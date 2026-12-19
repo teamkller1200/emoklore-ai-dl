@@ -36,7 +36,7 @@ strata launch --family qwen4-35b-a3b --model gsq-rco-iq3_xxs-abliterated `
 
 起動時のログに `CPU workers on logical processors 2,4,6,8,10` と出ることを確かめる。APIは `http://127.0.0.1:8080/v1` で待ち受ける。
 
-Strataの資料では、`--pool-cores` はQwen3.8-Flash-Next用エンジンの機能として説明されている。Qwen4-35B-A3Bは別のエンジン（strata-q4-lite）で動くため、このオプションが効くかは分からない。ログに上の行が出ない場合は、`strata launch --help` で計算用スレッドの数（`--pool-workers` など）やコアの指定ができるかを調べ、計算用スレッドを5つに減らす。どちらもできない場合は、その結果を記録したうえで、そのまま `concurrent-test.mjs` を実行して速度の低下を測る。
+Qwen4-35B-A3B（`q4_lite` エンジン 0.1.84）で `--pool-cores 2,4,6,8,10` が有効なことは、`%LOCALAPPDATA%\Strata\launch\gsq-rco-iq3_xxs-abliterated-64k.engine.log` の起動ログ（`5 pool workers on logical processors 2,4,6,8,10, the host thread on 0`、`CPU workers on logical processors 2,4,...,10`）で確認した（2026-12-19）。
 
 ## 2. WSL2でirodori-cpuを起動する
 
@@ -46,19 +46,19 @@ Strataの資料では、`--pool-cores` はQwen3.8-Flash-Next用エンジンの�
 | --- | --- |
 | WSL2 | Arch Linux。`%UserProfile%\.wslconfig` で `processors=2`、`memory=4GB` |
 | irodori-cpu | 0.2.0。`/root/.local/bin/irodori-cpu` |
-| モデル | `irodori-tts-v5-mf`、`irodori-tts-v5-pdd4`（どちらもq8_0、各約1.6 GB）。`~/.cache/speech.cpp/models/` にある |
+| モデル | `irodori-tts-v5-pdd4`（本番で使用、spec.md 2.2節）と、比較テスト用の `irodori-tts-v5-mf`（どちらもq8_0、各約1.6 GB）。`~/.cache/speech.cpp/models/` にある |
 
 PowerShellから次のコマンドで起動する。ポートはStrataの8080とぶつからないよう8081にする。止めるときは Ctrl+C を押す。
 
 ```powershell
-wsl -e bash -c "~/.local/bin/irodori-cpu serve irodori-tts-v5-mf irodori-tts-v5-pdd4 --threads 2 --port 8081"
+wsl -e bash -c "~/.local/bin/irodori-cpu serve irodori-tts-v5-pdd4 --threads 2 --port 8081"
 ```
 
+- `tts-test.mjs` でMFと比べるときは、`serve` の引数に `irodori-tts-v5-mf` も並べる（2つのモデルを読み込むと、WSL2のメモリ4 GBのうち約1.9 GBを使う）
 - `--threads 2` は省かない。irodori-cpuは、WSL2の2つの仮想CPUを1つの物理コアの2スレッドと見なし、指定しないと1スレッドで動く
-- 2つのモデルを読み込むと、WSL2のメモリ4 GBのうち約1.9 GBを使う
 - 起動すると `listening on 127.0.0.1:8081` と表示される。Windows側から `http://127.0.0.1:8081/health` を開いて `{"status":"ok"}` が返れば準備できている。返らない場合は、WSL2のlocalhost転送が無効になっていないかを確かめる
 
-新しいPCで用意するときは、`.wslconfig` に `processors=2` を書いて `wsl --shutdown` で再起動する。そのあと、WSL2の中で公式の手順（https://github.com/nyosegawa/irodori-cpu#install）に従ってインストールし、`irodori-cpu pull irodori-tts-v5-mf irodori-tts-v5-pdd4` でモデルを取ってくる。
+新しいPCで用意するときは、`.wslconfig` に `processors=2` を書いて `wsl --shutdown` で再起動する。そのあと、WSL2の中で公式の手順（https://github.com/nyosegawa/irodori-cpu#install）に従ってインストールし、`irodori-cpu pull irodori-tts-v5-pdd4` でモデルを取ってくる（MFとの比較テストをするときだけ `irodori-tts-v5-mf` も取得する）。
 
 ## 3. 検証を実行する
 
