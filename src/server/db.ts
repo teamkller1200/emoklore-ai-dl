@@ -37,7 +37,7 @@ export function openDatabase(dbPath: string): DatabaseSync {
       model TEXT NOT NULL,
       sampling_json TEXT NOT NULL DEFAULT '{}',
       extra_body_json TEXT NOT NULL DEFAULT '{}',
-      context_length INTEGER NOT NULL DEFAULT 32768,
+      context_length INTEGER NOT NULL DEFAULT 262144,
       supports_tools INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL

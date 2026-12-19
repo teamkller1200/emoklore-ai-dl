@@ -218,7 +218,7 @@ export function ensureDefaultPreset(db: DatabaseSync): LlmPresetView {
     `INSERT INTO llm_presets (
        id, name, is_default, base_url, api_key_enc, api_key_last4, model,
        sampling_json, extra_body_json, context_length, supports_tools, created_at, updated_at
-     ) VALUES (?, ?, 1, ?, '', '', 'strata', ?, ?, 32768, 1, ?, ?)`,
+     ) VALUES (?, ?, 1, ?, '', '', 'strata', ?, ?, 262144, 1, ?, ?)`,
   ).run(
     id,
     'Strata (Qwen4-35B-A3B)',
@@ -288,7 +288,7 @@ export function createLlmPreset(
   const apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
   const sampling = normalizeSampling(input.sampling);
   const extraBody = normalizeExtraBody(input.extraBody);
-  const contextLength = Math.max(2048, Number(input.contextLength ?? 32768) || 32768);
+  const contextLength = Math.max(2048, Number(input.contextLength ?? 262144) || 262144);
   const supportsTools = input.supportsTools === undefined ? true : Boolean(input.supportsTools);
   const isDefault = Boolean(input.isDefault);
   const id = generateId();
@@ -394,10 +394,7 @@ export function updateLlmPreset(
 export function deleteLlmPreset(db: DatabaseSync, id: string): void {
   const existing = db.prepare('SELECT * FROM llm_presets WHERE id = ?').get(id) as LlmPresetRecord | undefined;
   if (!existing) throw Object.assign(new Error('プリセットが見つかりません'), { status: 404 });
-  const count = (db.prepare('SELECT COUNT(*) AS cnt FROM llm_presets').get() as { cnt: number }).cnt;
-  if (count <= 1) {
-    throw Object.assign(new Error('最後のプリセットは削除できません'), { status: 400 });
-  }
+  // 全部消えても、次にAIを使うとき resolvePresetForPurpose が既定のプリセットを作り直す
   db.prepare('DELETE FROM llm_presets WHERE id = ?').run(id);
   if (existing.is_default) {
     const first = db.prepare('SELECT id FROM llm_presets ORDER BY created_at ASC LIMIT 1').get() as { id: string } | undefined;
@@ -430,7 +427,7 @@ export function buildRuntimeConfigFromInput(
     model,
     sampling: normalizeSampling(input.sampling),
     extraBody: normalizeExtraBody(input.extraBody),
-    contextLength: Math.max(2048, Number(input.contextLength ?? 32768) || 32768),
+    contextLength: Math.max(2048, Number(input.contextLength ?? 262144) || 262144),
     supportsTools: input.supportsTools === undefined ? true : Boolean(input.supportsTools),
   };
 }

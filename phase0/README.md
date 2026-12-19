@@ -20,14 +20,14 @@
 strata launch --family qwen4-35b-a3b --model gsq-rco-iq3_xxs-abliterated `
   --model-path "D:\Strata\models\qwen4-35b-a3b\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf" `
   --custom-label gsq-iq3_xxs-abliterated `
-  --drafting dflash2 --context 64k --vision off --parallel 1 --access local --port 8080 --pool-cores 2,4,6,8,10
+  --drafting dflash2 --context 256k --vision off --parallel 1 --access local --port 8080 --pool-cores 2,4,6,8,10
 ```
 
 | オプション | 理由 |
 | --- | --- |
 | `--model-path`、`--custom-label` | 手元のGSQ-RCO IQ3_XXS（abliteration版）を自分のビルドとして読ませる |
 | `--drafting dflash2` | 下書きモデルで出力を速くする。DFlash2は1リクエストずつしか処理しないため `--parallel 1` にする |
-| `--context 64k` | 長いセッションのログを入れるため |
+| `--context 256k` | 長いセッションのログを入れるため |
 | `--vision off` | 画像は使わないため。メモリを節約できる |
 | `--access local` | このPCからだけ接続できるようにする。友人はアプリサーバー経由で使い、LLMには直接つながない |
 | `--pool-cores 2,4,6,8,10` | TTS用にCPUのコア6〜7を空けるため、計算用スレッドをコア1〜5に固定する（spec.md 2.3節） |

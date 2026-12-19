@@ -17,8 +17,9 @@ export function LlmSettingsView({ presets, onChanged }: LlmSettingsViewProps) {
   const [topP, setTopP] = useState('0.8');
   const [topK, setTopK] = useState('20');
   const [presencePenalty, setPresencePenalty] = useState('0');
-  const [extraBody, setExtraBody] = useState('{"reasoning_effort":"none"}');
-  const [contextLength, setContextLength] = useState('32768');
+  const [extraBody, setExtraBody] = useState('');
+  const [reasoningEffort, setReasoningEffort] = useState('none');
+  const [contextLength, setContextLength] = useState('262144');
   const [supportsTools, setSupportsTools] = useState(true);
   const [isDefault, setIsDefault] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -37,8 +38,9 @@ export function LlmSettingsView({ presets, onChanged }: LlmSettingsViewProps) {
     setTopP('0.8');
     setTopK('20');
     setPresencePenalty('0');
-    setExtraBody('{"reasoning_effort":"none"}');
-    setContextLength('32768');
+    setExtraBody('');
+    setReasoningEffort('none');
+    setContextLength('262144');
     setSupportsTools(true);
     setIsDefault(false);
     setTestResult(null);
@@ -55,7 +57,9 @@ export function LlmSettingsView({ presets, onChanged }: LlmSettingsViewProps) {
     setTopP(p.sampling.top_p !== undefined ? String(p.sampling.top_p) : '');
     setTopK(p.sampling.top_k !== undefined ? String(p.sampling.top_k) : '');
     setPresencePenalty(p.sampling.presence_penalty !== undefined ? String(p.sampling.presence_penalty) : '');
-    setExtraBody(Object.keys(p.extraBody).length > 0 ? JSON.stringify(p.extraBody) : '');
+    const { reasoning_effort: effort, ...restBody } = p.extraBody;
+    setReasoningEffort(typeof effort === 'string' ? effort : '');
+    setExtraBody(Object.keys(restBody).length > 0 ? JSON.stringify(restBody) : '');
     setContextLength(String(p.contextLength));
     setSupportsTools(p.supportsTools);
     setIsDefault(p.isDefault);
@@ -70,13 +74,16 @@ export function LlmSettingsView({ presets, onChanged }: LlmSettingsViewProps) {
     if (topP.trim() !== '') sampling.top_p = Number(topP);
     if (topK.trim() !== '') sampling.top_k = Number(topK);
     if (presencePenalty.trim() !== '') sampling.presence_penalty = Number(presencePenalty);
+    const body: Record<string, unknown> = extraBody.trim() ? JSON.parse(extraBody) : {};
+    if (reasoningEffort) body.reasoning_effort = reasoningEffort;
+    else delete body.reasoning_effort;
     const payload: Record<string, unknown> = {
       name: name.trim(),
       baseUrl: baseUrl.trim(),
       model: model.trim(),
       sampling,
-      extraBody: extraBody.trim() ? JSON.parse(extraBody) : {},
-      contextLength: Number(contextLength) || 32768,
+      extraBody: body,
+      contextLength: Number(contextLength) || 262144,
       supportsTools,
       isDefault,
     };
@@ -168,9 +175,7 @@ export function LlmSettingsView({ presets, onChanged }: LlmSettingsViewProps) {
                   接続テスト
                 </button>
                 <button className="btn" type="button" onClick={() => loadPreset(p)}>編集</button>
-                {presets.length > 1 && (
-                  <button className="btn btn-danger" type="button" onClick={() => void handleDelete(p)}>削除</button>
-                )}
+                <button className="btn btn-danger" type="button" onClick={() => void handleDelete(p)}>削除</button>
               </div>
             </div>
           ))}
@@ -239,8 +244,17 @@ export function LlmSettingsView({ presets, onChanged }: LlmSettingsViewProps) {
           </label>
         </div>
         <label className="label">
-          extra_body（JSON）
-          <input className="input" value={extraBody} onChange={(e) => setExtraBody(e.target.value)} placeholder='{"reasoning_effort":"none"}' />
+          reasoning_effort（思考の量）
+          <select className="select" value={reasoningEffort} onChange={(e) => setReasoningEffort(e.target.value)}>
+            <option value="">送らない</option>
+            {['none', 'low', 'high', 'xhigh'].map((v) => (
+              <option key={v} value={v}>{v}</option>
+            ))}
+          </select>
+        </label>
+        <label className="label">
+          extra_body（JSON。reasoning_effort は上のドロップダウンで指定）
+          <input className="input" value={extraBody} onChange={(e) => setExtraBody(e.target.value)} placeholder='{"chat_template_kwargs":{"enable_thinking":false}}' />
         </label>
         <label className="label">
           context_length

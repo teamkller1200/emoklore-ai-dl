@@ -160,7 +160,7 @@ irodori-cpuの作者の測定では、AVX2のみのZen 3の2コアで、v5-Small
 | model | `strata` | リクエストの `model` に入れる |
 | sampling | temperature、top_p、top_k、presence_penalty | 空欄の項目は送らない |
 | extra_body | `{"reasoning_effort":"none"}` | サーバー独自の項目をJSONで追加する（思考を切る指定など） |
-| context_length | 32768 | 6.4節の要約の閾値の計算に使う |
+| context_length | 262144 | 6.4節の要約の閾値の計算に使う |
 | supports_tools | true | falseのサーバーでは、6.3節のツールを使わず、数値の変更はホストが手で行う。判定の依頼はgate（6.6節）なので影響しない |
 
 - 用途ごとに接続先を分けられる: DL本体、判定の要否（6.6節）、記憶の要約（6.4節）、シナリオの下書き作成（4.7節）。分けない場合はDL本体の設定を使う
