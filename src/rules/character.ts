@@ -1,6 +1,5 @@
+import { calcMaxHp, calcMaxMp, getSkillCatalog } from './catalog.ts';
 import { isValidEmotion } from './emotions.ts';
-import { getSkillCatalog } from './skills.ts';
-import { calcMaxHp, calcMaxMp } from './status.ts';
 import type {
   Abilities,
   AllocatableAbilityKey,

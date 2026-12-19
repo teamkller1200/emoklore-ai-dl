@@ -1,0 +1,113 @@
+import type { CheckResult } from '../rules/index.ts';
+import type { NarrationSegment, SessionEventRecord } from './events.ts';
+
+function escapeHtml(text: string): string {
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+interface FormattedEntry {
+  text: string;
+  className?: string;
+}
+
+function normalizeChatKind(value: unknown): 'rp' | 'action' | 'secret_to_dl' | 'rule_question' {
+  if (value === 'action' || value === 'secret_to_dl' || value === 'rule_question') return value;
+  return 'rp';
+}
+
+function formatEventEntries(ev: SessionEventRecord): FormattedEntry[] {
+  const p = ev.payload;
+  const tag = ev.visibleTo ? '[秘密] ' : '';
+
+  if (ev.type === 'dl_narration') {
+    const segs = Array.isArray(p.segments) ? (p.segments as NarrationSegment[]) : [];
+    return segs.map((s) => ({
+      text: s.speaker === 'narration'
+        ? `DL: ${s.text}`
+        : `${s.speaker.replace(/^npc:/, '')}: ${s.text}`,
+    }));
+  }
+  if (ev.type === 'dl_secret') {
+    return [{
+      text: `${tag}DL -> ${String(p.targetPlayerName ?? '')}: ${String(p.text ?? '')}`,
+      className: 'kind-secret_to_dl',
+    }];
+  }
+  if (ev.type === 'chat') {
+    const who = String(p.characterName ?? p.playerName ?? '');
+    const kind = normalizeChatKind(p.kind);
+    const kindLabel =
+      kind === 'action'
+        ? '行動宣言'
+        : kind === 'secret_to_dl'
+          ? 'DLへ秘密'
+          : kind === 'rule_question'
+            ? 'ルール質問'
+            : 'RP';
+    return [{
+      text: `${tag}${who}（${kindLabel}）: ${String(p.text ?? '')}`,
+      className: `kind-${kind}`,
+    }];
+  }
+  if (ev.type === 'check_rolled') {
+    const r = p.result as CheckResult | undefined;
+    const label = p.kind === 'resonance' ? `共鳴判定［${String(p.emotion ?? '')}］` : `〈${String(p.skillName ?? '')}〉`;
+    const proxy = p.isProxy ? '（ホスト代理）' : '';
+    return [{
+      text: `判定 ${String(p.characterName ?? '')} ${label}${proxy}: ${r?.numDice ?? 0}DM<=${r?.threshold ?? 0} [${(r?.dice ?? []).join(', ')}] -> 成功数${r?.successes ?? 0} ${r?.outcomeLabel ?? ''}`,
+    }];
+  }
+  if (ev.type === 'stat_adjusted') {
+    return [{
+      text: `数値修正 ${String(p.characterName ?? '')}（${String(p.actorName ?? '')}）: ${JSON.stringify(p.changes ?? {})} / ${String(p.reason ?? '')}`,
+    }];
+  }
+  if (ev.type === 'stop_signal') {
+    return [{ text: `[配慮] ${String(p.message ?? 'ストップが押されました')}` }];
+  }
+  if (ev.type === 'scene_changed') {
+    return [{ text: `--- 場面: ${String(p.sceneTitle ?? '')} ---` }];
+  }
+  return [];
+}
+
+export function exportSessionLog(
+  title: string,
+  events: readonly SessionEventRecord[],
+  format: 'txt' | 'html',
+  includeSecrets: boolean,
+): string {
+  const filtered = includeSecrets ? events : events.filter((ev) => ev.visibleTo === null);
+  const entries = filtered.flatMap((ev) => formatEventEntries(ev));
+
+  if (format === 'txt') {
+    return [`# ${title}`, '', ...entries.map((e) => e.text)].join('\n');
+  }
+
+  const body = entries
+    .map((entry) =>
+      entry.className
+        ? `<p class="${entry.className}">${escapeHtml(entry.text)}</p>`
+        : `<p>${escapeHtml(entry.text)}</p>`,
+    )
+    .join('\n');
+  return [
+    '<!doctype html>',
+    '<html lang="ja">',
+    '<head>',
+    '<meta charset="utf-8">',
+    `<title>${escapeHtml(title)} - セッションログ</title>`,
+    '<style>body{background:#121212;color:#ededed;font-family:"Zen Kaku Gothic New",sans-serif;max-width:820px;margin:0 auto;padding:24px;line-height:1.8}h1{font-family:"Shippori Mincho",serif}p{margin:0 0 10px;border-bottom:1px solid #262626;padding-bottom:8px}.kind-rp{color:#ededed}.kind-action{color:#f3ce84}.kind-rule_question{color:#9cd0ee}.kind-secret_to_dl{color:#e2b6f5}</style>',
+    '</head>',
+    '<body>',
+    `<h1>${escapeHtml(title)}</h1>`,
+    body,
+    '</body>',
+    '</html>',
+  ].join('\n');
+}

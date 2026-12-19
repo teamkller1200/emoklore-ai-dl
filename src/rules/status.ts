@@ -1,13 +1,8 @@
+import { calcMaxHp, calcMaxMp } from './catalog.ts';
 import { rollD, cryptoRng } from './dice.ts';
 import type { Abilities, CharacterStatus, CheckResult, Condition, Rng } from './types.ts';
 
-export function calcMaxHp(abilities: Pick<Abilities, '身体'>): number {
-  return abilities.身体 + 10;
-}
-
-export function calcMaxMp(abilities: Pick<Abilities, '精神' | '知力'>): number {
-  return abilities.精神 + abilities.知力;
-}
+export { calcMaxHp, calcMaxMp };
 
 export function createInitialStatus(
   abilities: Abilities,

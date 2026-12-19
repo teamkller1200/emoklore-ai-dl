@@ -1,0 +1,454 @@
+import { useRef, useState } from 'react';
+import { findEmotion } from '../../rules/client.ts';
+import {
+  api,
+  clearStoredToken,
+  setStoredToken,
+  type PlayerInfo,
+  type RoomSummary,
+  type SavedCharacter,
+  type ScenarioNpc,
+} from '../api.ts';
+
+interface LobbyViewProps {
+  player: PlayerInfo | null;
+  rooms: RoomSummary[];
+  characters: SavedCharacter[];
+  initialRoomId: string;
+  onAuthenticated: (player: PlayerInfo) => void;
+  onRefresh: () => Promise<void>;
+  onOpenRoom: (roomId: string) => void;
+  onNewCharacter: () => void;
+  onEditCharacter: (character: SavedCharacter) => void;
+}
+
+function emotionCategory(name: string): string {
+  return findEmotion(name)?.category ?? '傷';
+}
+
+export function LobbyView(props: LobbyViewProps) {
+  const [tab, setTab] = useState<'rooms' | 'characters'>('rooms');
+  const [displayName, setDisplayName] = useState('');
+  const [handoverCode, setHandoverCode] = useState('');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  // ルーム作成
+  const [roomTitle, setRoomTitle] = useState('');
+  const [sceneTitle, setSceneTitle] = useState('導入');
+  const [createPass, setCreatePass] = useState('');
+  const [quickstart, setQuickstart] = useState(false);
+  const [publicHandout, setPublicHandout] = useState('');
+  const [hostCharId, setHostCharId] = useState('');
+  const [npcsText, setNpcsText] = useState('管理人・佐伯');
+
+  // ルーム参加
+  const [joinRoomId, setJoinRoomId] = useState(props.initialRoomId);
+  const [joinPass, setJoinPass] = useState('');
+  const [joinRole, setJoinRole] = useState<'pl' | 'spectator'>('pl');
+  const [joinCharId, setJoinCharId] = useState(props.characters[0]?.id ?? '');
+  const [ngTopics, setNgTopics] = useState('');
+
+  const importRef = useRef<HTMLInputElement>(null);
+
+  const handleRegister = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    try {
+      const res = await api.registerPlayer(displayName.trim());
+      setStoredToken(res.token);
+      props.onAuthenticated(res.player);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '登録に失敗しました');
+    }
+  };
+
+  const handleClaimHandover = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    try {
+      const res = await api.claimHandover(handoverCode.trim());
+      setStoredToken(res.token);
+      props.onAuthenticated(res.player);
+      props.onOpenRoom(res.roomId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '引き継ぎに失敗しました');
+    }
+  };
+
+  const handleCreateRoom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    try {
+      const npcs: ScenarioNpc[] = npcsText
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((name, i) => ({ id: `npc_${i + 1}`, name, initial: name.slice(0, 1) }));
+      const res = await api.createRoom({
+        title: roomTitle.trim(),
+        sceneTitle: sceneTitle.trim() || '導入',
+        passphrase: createPass,
+        quickstart,
+        publicHandout,
+        npcs,
+        characterId: hostCharId || null,
+      });
+      await props.onRefresh();
+      props.onOpenRoom(res.roomId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'ルーム作成に失敗しました');
+    }
+  };
+
+  const handleJoinRoom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    try {
+      const rid = joinRoomId.trim();
+      await api.joinRoom(rid, {
+        passphrase: joinPass,
+        role: joinRole,
+        characterId: joinRole === 'pl' ? joinCharId || null : null,
+        ngTopics,
+      });
+      await props.onRefresh();
+      props.onOpenRoom(rid);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '参加に失敗しました');
+    }
+  };
+
+  const handleCopyCcfolia = async (ch: SavedCharacter) => {
+    setError('');
+    try {
+      const piece = await api.getCcfolia(ch.id);
+      await navigator.clipboard.writeText(JSON.stringify(piece));
+      setNotice(`「${ch.name}」のココフォリア駒をコピーしました`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'コピーに失敗しました');
+    }
+  };
+
+  const handleExportChar = async (ch: SavedCharacter) => {
+    setError('');
+    try {
+      const data = await api.exportCharacter(ch.id);
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${ch.name}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '書き出しに失敗しました');
+    }
+  };
+
+  const handleImportChar = async (file: File) => {
+    setError('');
+    try {
+      const parsed = JSON.parse(await file.text()) as unknown;
+      await api.importCharacter(parsed);
+      await props.onRefresh();
+      setNotice('キャラクターを読み込みました');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '読み込みに失敗しました');
+    }
+  };
+
+  const handleDuplicate = async (ch: SavedCharacter) => {
+    setError('');
+    try {
+      await api.duplicateCharacter(ch.id);
+      await props.onRefresh();
+      setNotice(`「${ch.name}」を複製しました`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '複製に失敗しました');
+    }
+  };
+
+  const handleDelete = async (ch: SavedCharacter) => {
+    if (!window.confirm(`「${ch.name}」を削除しますか？`)) return;
+    setError('');
+    try {
+      await api.deleteCharacter(ch.id);
+      await props.onRefresh();
+      setNotice(`「${ch.name}」を削除しました`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '削除に失敗しました');
+    }
+  };
+
+  if (!props.player) {
+    return (
+      <div className="page-shell">
+        <div className="page-container" style={{ maxWidth: 560 }}>
+          <div>
+            <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>非公式オンラインセッションツール</div>
+            <h1 className="wizard-h1" style={{ marginTop: 4 }}>エモクロアTRPG</h1>
+          </div>
+          {error && <div className="error-box">{error}</div>}
+          <form className="card" onSubmit={handleRegister}>
+            <div style={{ fontWeight: 700, fontSize: 16 }}>表示名を決めてはじめる</div>
+            <label className="label">
+              表示名
+              <input
+                className="input"
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+                placeholder="例: 湊"
+                required
+              />
+            </label>
+            <button className="btn btn-gold" type="submit">登録してロビーへ</button>
+          </form>
+          <form className="card" onSubmit={handleClaimHandover}>
+            <div style={{ fontWeight: 700, fontSize: 15 }}>別のブラウザから引き継ぐ</div>
+            <label className="label">
+              ホストから受け取った引き継ぎコード
+              <input
+                className="input"
+                value={handoverCode}
+                onChange={(e) => setHandoverCode(e.target.value)}
+                placeholder="コードを入力"
+                required
+              />
+            </label>
+            <button className="btn" type="submit">引き継いで参加</button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="page-shell">
+      <div className="page-container">
+        <header className="wizard-header">
+          <div style={{ flex: '1 1 320px' }}>
+            <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+              ログイン中: <span style={{ color: 'var(--gold)' }}>{props.player.displayName}</span>
+            </div>
+            <h1 className="wizard-h1">ロビー</h1>
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              className={`group-tab ${tab === 'rooms' ? 'active' : ''}`}
+              type="button"
+              onClick={() => setTab('rooms')}
+            >
+              ルーム
+            </button>
+            <button
+              className={`group-tab ${tab === 'characters' ? 'active' : ''}`}
+              type="button"
+              onClick={() => setTab('characters')}
+            >
+              共鳴者一覧（{props.characters.length}）
+            </button>
+            <button
+              className="btn"
+              type="button"
+              onClick={() => {
+                clearStoredToken();
+                location.reload();
+              }}
+            >
+              切替
+            </button>
+          </div>
+        </header>
+
+        {error && <div className="error-box">{error}</div>}
+        {notice && (
+          <div className="stat-log-card" style={{ borderColor: 'var(--gold)', color: 'var(--gold)' }}>
+            {notice}
+          </div>
+        )}
+
+        {tab === 'rooms' ? (
+          <div className="wizard-grid">
+            <div className="wizard-main">
+              <div className="card">
+                <div style={{ fontWeight: 700, fontSize: 16 }}>参加中のルーム</div>
+                {props.rooms.length === 0 ? (
+                  <div style={{ color: 'var(--text-muted)', fontSize: 14 }}>まだ参加しているルームはありません。</div>
+                ) : (
+                  props.rooms.map((r) => (
+                    <div key={r.id} className="skill-card" style={{ justifyContent: 'space-between' }}>
+                      <div>
+                        <div style={{ fontWeight: 700, fontSize: 16 }}>{r.title}</div>
+                        <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+                          {r.sceneTitle} ／ {r.role === 'host' ? 'ホスト（DL）' : r.role === 'spectator' ? '観戦' : 'PL'}
+                          {r.quickstart ? ' ／ クイックスタート' : ''}
+                        </div>
+                        <div style={{ fontSize: 12, color: 'var(--text-dim)' }}>ルームID: {r.id}</div>
+                      </div>
+                      <button className="btn btn-white" type="button" onClick={() => props.onOpenRoom(r.id)}>
+                        開く
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <form className="card" onSubmit={handleJoinRoom}>
+                <div style={{ fontWeight: 700, fontSize: 16 }}>合言葉でルームに参加する</div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+                  <label className="label">
+                    ルームID
+                    <input className="input" value={joinRoomId} onChange={(e) => setJoinRoomId(e.target.value)} required />
+                  </label>
+                  <label className="label">
+                    合言葉
+                    <input className="input" type="password" value={joinPass} onChange={(e) => setJoinPass(e.target.value)} required />
+                  </label>
+                  <label className="label">
+                    参加形式
+                    <select className="select" value={joinRole} onChange={(e) => setJoinRole(e.target.value as 'pl' | 'spectator')}>
+                      <option value="pl">プレイヤー（PL）</option>
+                      <option value="spectator">観戦者</option>
+                    </select>
+                  </label>
+                  {joinRole === 'pl' && (
+                    <label className="label">
+                      使用する共鳴者
+                      <select className="select" value={joinCharId} onChange={(e) => setJoinCharId(e.target.value)}>
+                        <option value="">（あとで選ぶ）</option>
+                        {props.characters.map((c) => (
+                          <option key={c.id} value={c.id}>{c.name}</option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                </div>
+                {joinRole === 'pl' && (
+                  <label className="label">
+                    扱ってほしくない感情・題材（任意）
+                    <input className="input" value={ngTopics} onChange={(e) => setNgTopics(e.target.value)} placeholder="ホストにだけ伝わります" />
+                  </label>
+                )}
+                <button className="btn btn-white" type="submit" style={{ alignSelf: 'flex-start' }}>参加する</button>
+              </form>
+            </div>
+
+            <form className="wizard-aside" onSubmit={handleCreateRoom}>
+              <div style={{ fontWeight: 700, fontSize: 16 }}>新しいルームを作る（ホスト）</div>
+              <label className="label">
+                ルーム名
+                <input className="input" value={roomTitle} onChange={(e) => setRoomTitle(e.target.value)} placeholder="例: 共鳴する部屋" required />
+              </label>
+              <label className="label">
+                最初の場面名
+                <input className="input" value={sceneTitle} onChange={(e) => setSceneTitle(e.target.value)} />
+              </label>
+              <label className="label">
+                合言葉
+                <input className="input" type="password" value={createPass} onChange={(e) => setCreatePass(e.target.value)} required />
+              </label>
+              <label className="label">
+                登場NPC（1行に1人）
+                <textarea className="textarea" value={npcsText} onChange={(e) => setNpcsText(e.target.value)} />
+              </label>
+              <label className="label">
+                全員用ハンドアウト（任意）
+                <textarea className="textarea" value={publicHandout} onChange={(e) => setPublicHandout(e.target.value)} />
+              </label>
+              <label className="label">
+                ホストがPLを兼ねる場合の共鳴者（任意）
+                <select className="select" value={hostCharId} onChange={(e) => setHostCharId(e.target.value)}>
+                  <option value="">（DL専任）</option>
+                  {props.characters.map((c) => (
+                    <option key={c.id} value={c.id}>{c.name}</option>
+                  ))}
+                </select>
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 14, color: 'var(--text-sub)' }}>
+                <input type="checkbox" checked={quickstart} onChange={(e) => setQuickstart(e.target.checked)} />
+                クイックスタートルールで遊ぶ
+              </label>
+              <button className="btn btn-gold" type="submit">ルームを作成</button>
+            </form>
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+              <button className="btn btn-gold" type="button" onClick={props.onNewCharacter}>
+                新しい共鳴者を作る
+              </button>
+              <button className="btn" type="button" onClick={() => importRef.current?.click()}>
+                JSONから読み込む
+              </button>
+              <input
+                ref={importRef}
+                type="file"
+                accept="application/json"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) void handleImportChar(file);
+                  e.target.value = '';
+                }}
+              />
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                ココフォリア駒のアバター画像はココフォリア上で設定してください。
+              </span>
+            </div>
+
+            {props.characters.length === 0 ? (
+              <div className="card" style={{ color: 'var(--text-muted)' }}>
+                保存された共鳴者はまだありません。「新しい共鳴者を作る」から作成できます。
+              </div>
+            ) : (
+              props.characters.map((ch) => (
+                <div key={ch.id} className="skill-card" style={{ justifyContent: 'space-between', alignItems: 'flex-start' }}>
+                  <div style={{ display: 'flex', gap: 14, alignItems: 'center', flex: '1 1 280px' }}>
+                    <div className="self-avatar">
+                      {ch.avatarUrl ? <img src={ch.avatarUrl} alt={ch.name} /> : ch.name.slice(0, 1)}
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      <div className="font-display" style={{ fontSize: 20, fontWeight: 800, color: 'var(--gold)' }}>
+                        {ch.name}
+                      </div>
+                      <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+                        {ch.profile.occupation || '職業未入力'} ／ HP {ch.maxHp} ／ MP {ch.maxMp} ／ 〈∞共鳴〉Lv{ch.resonanceInitial}
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        {ch.emotions.surface && (
+                          <span className={`emotion-pill emotion-${emotionCategory(ch.emotions.surface)}`}>
+                            表 {ch.emotions.surface}
+                          </span>
+                        )}
+                        {ch.emotions.back && (
+                          <span className={`emotion-pill emotion-${emotionCategory(ch.emotions.back)}`}>
+                            裏 {ch.emotions.back}
+                          </span>
+                        )}
+                        {ch.emotions.roots && (
+                          <span className={`emotion-pill emotion-${emotionCategory(ch.emotions.roots)}`}>
+                            ルーツ {ch.emotions.roots}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button className="btn" type="button" onClick={() => props.onEditCharacter(ch)}>編集</button>
+                    <button className="btn" type="button" onClick={() => void handleCopyCcfolia(ch)}>
+                      ココフォリア駒をコピー
+                    </button>
+                    <button className="btn" type="button" onClick={() => void handleExportChar(ch)}>JSON</button>
+                    <button className="btn" type="button" onClick={() => void handleDuplicate(ch)}>複製</button>
+                    <button className="btn btn-danger" type="button" onClick={() => void handleDelete(ch)}>削除</button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
