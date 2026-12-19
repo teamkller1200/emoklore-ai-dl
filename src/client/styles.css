@@ -320,6 +320,25 @@ textarea:focus-visible {
   flex-direction: column;
   gap: 18px;
   width: 100%;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.main-log::-webkit-scrollbar {
+  width: 8px;
+}
+
+.main-log::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.main-log::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 4px;
+}
+
+.main-log::-webkit-scrollbar-thumb:hover {
+  background: var(--text-dim);
 }
 
 .main-log > * {
