@@ -28,11 +28,36 @@ function reply(body) {
   if (process.env.MOCK_BAD) return { content: '黒田は3年前、水無瀬 葵の事件を担当していた。判定してください。' };
   const last = body.messages.at(-1);
   const text = typeof last.content === 'string' ? last.content : '';
-  if (last.role === 'user' && text.includes('引き出し'))
-    return { tool: { name: 'request_check', arguments: JSON.stringify({ character: '佐倉 遥', skills: ['検索', '＊調査'], reason: '引き出しを探す' }) } };
-  if (last.role === 'user' && body.messages.some((m) => typeof m.content === 'string' && m.content.includes('鏡の間の扉を開けて')))
-    return { tool: { name: 'request_resonance_check', arguments: JSON.stringify({ targets: ['佐倉 遥', '黒田 誠'], strength: 5, increase: 1, emotion: '孤独（傷）' }) } };
-  const t = last.role === 'tool' ? '引き出しの奥から、少女の日記が出てきた。' : 'ほこりの積もったホールに、二人の足音が響く。'.repeat(body.max_tokens > 700 ? 1 : 8);
+  // gate 判定係リクエスト
+  if (body.messages[0]?.content?.includes('判定係')) {
+    if (text.includes('引き出し')) return { content: JSON.stringify({ check: 'skill', character: '佐倉 遥', skills: ['検索', '＊調査'] }) };
+    if (text.includes('鏡の間の扉を開けて')) return { content: JSON.stringify({ check: 'resonance', targets: ['佐倉 遥', '黒田 誠'], strength: 5, increase: 1, emotion: '孤独（傷）' }) };
+    if (text.includes('扉に耳を当てて')) return { content: JSON.stringify({ check: 'skill', character: '佐倉 遥', skills: ['聞き耳', '＊知覚'] }) };
+    return { content: JSON.stringify({ check: 'none' }) };
+  }
+  // 旧ツール方式（check / resonance）
+  if (body.tools?.some((t) => t.function?.name === 'request_check')) {
+    if (last.role === 'user' && text.includes('引き出し'))
+      return { tool: { name: 'request_check', arguments: JSON.stringify({ character: '佐倉 遥', skills: ['検索', '＊調査'], reason: '引き出しを探す' }) } };
+    if (last.role === 'user' && body.messages.some((m) => typeof m.content === 'string' && m.content.includes('鏡の間の扉を開けて')))
+      return { tool: { name: 'request_resonance_check', arguments: JSON.stringify({ targets: ['佐倉 遥', '黒田 誠'], strength: 5, increase: 1, emotion: '孤独（傷）' }) } };
+  }
+  // 描写ケース
+  if (text.includes('合計400字前後')) {
+    return {
+      content: JSON.stringify({
+        segments: [
+          { speaker: 'narration', text: '扉を開けると、ひんやりとした湿った空気が頬をなでた。四方の壁を覆う古い鏡が、薄暗い光を幾重にも反射し、部屋の奥行きをわからなくさせている。ほこりとわずかなカビの匂いの奥から、低く澄んだ水滴の音が響く。' + '鏡の表面には曇りがかかり、二人の足音が幾重にも反響して静寂を揺らす。'.repeat(4) },
+          { speaker: 'npc:鏡の少女', expression: '哀', style: '小さく、ささやくように', text: '……ずっと、ここで待っていたの。ひとりぼっちは、もういやなの。' },
+        ],
+      }),
+    };
+  }
+  if (text.includes('【判定結果】') || last.role === 'tool')
+    return { content: JSON.stringify({ segments: [{ speaker: 'narration', text: '引き出しの奥から、少女の日記が出てきた。' }] }) };
+  if (text.includes('来たことあるんですか'))
+    return { content: JSON.stringify({ segments: [{ speaker: 'narration', text: '遥の問いかけに、黒田さんはどう答えますか？' }] }) };
+  const t = 'ほこりの積もったホールに、二人の足音が響く。'.repeat(body.max_tokens > 700 ? 1 : 8);
   return { content: JSON.stringify({ segments: [{ speaker: 'narration', text: t }] }) };
 }
 

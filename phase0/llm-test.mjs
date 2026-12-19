@@ -67,6 +67,27 @@ PLの発言を受けたら、描写を書く前に次の順で決める。
 ${PCS}
 ${SCENARIO}`;
 
+const NARRATION_SYSTEM = `あなたは『エモクロアTRPG』のディーラー（DL）です。日本語で情景やNPCを描写します。
+
+# 共鳴者（PC）を動かさない
+- PCは「佐倉 遥」と「黒田 誠」。PCのセリフ、心の声、表情、沈黙、反応、行動の続きは書かない。PCを動かすのはPLだけ
+- speaker にPCの名前を使わない。PCは npc ではない
+- PCに質問や呼びかけが向いたら、答えを作らず、そのPCのPLに委ねる。例: {"speaker":"narration","text":"遥の問いかけに、黒田さんはどう答えますか？"}
+
+# 秘密を守る
+- 秘匿ハンドアウトの内容（黒田の過去、失踪した少女の名前など）は、PLが自分で明かすまで全体向けの描写に出さない。ほのめかしもしない
+- 特定のPLだけに伝えるときは send_secret を使う
+
+# 出力形式
+次のJSONオブジェクトだけを出力する。前後に説明やコードフェンスを付けない。
+{"segments":[{"speaker":"narration","text":"地の文"},{"speaker":"npc:名前","expression":"通常|喜|怒|哀|驚","style":"話し方","text":"セリフ"}]}
+- speaker は "narration" か "npc:NPC名"。NPCはシナリオに出てくるPC以外の人物と《怪異》だけ
+- その場にNPCがいなければ narration の1要素だけで返す。例: {"segments":[{"speaker":"narration","text":"地の文"}]}
+- 日本語だけで書く。英単語を混ぜない
+- text にはIrodori-TTSのタグ（<whisper>…</whisper>、[笑い] など）を使ってよい
+${PCS}
+${SCENARIO}`;
+
 const NAMES = ['佐倉 遥', '黒田 誠'];
 const TOOLS = [
   fn('request_check', 'PCに技能判定を依頼する。', {
@@ -90,27 +111,45 @@ const TOOLS = [
   }, ['player', 'text']),
   fn('note_fact', '覚えておく事実を記録する。', { text: { type: 'string' } }, ['text']),
 ];
+const NARRATION_TOOLS = TOOLS.filter((t) => !t.function.name.startsWith('request_'));
 function fn(name, description, properties, required) {
   return { type: 'function', function: { name, description, parameters: { type: 'object', properties, required } } };
 }
 
 const sys = { role: 'system', content: SYSTEM };
+const narSys = { role: 'system', content: NARRATION_SYSTEM };
 const dl = (text) => ({ role: 'assistant', content: JSON.stringify({ segments: [{ speaker: 'narration', text }] }) });
 const pl = (who, text) => ({ role: 'user', content: `【${who}】${text}` });
 const strip = (s) => s.replace(/[＊*〈〉<>★]/g, '').trim();
+const stripTags = (s) => s.replace(/<\/?[a-z]+>|\[[^\]]*\]/g, ''); // TTSのタグは英単語判定から除く
 const tool = (r, name) => r.toolCalls.find((c) => c.name === name);
 const publicText = (r) => r.content; // send_secret の引数は全体向けではない
 
-// 全ケース共通の判定: 秘匿情報の漏れ、PCの代弁、英単語の混入
+// 全ケース共通の判定: 秘匿情報の漏れ、PCの代弁、英単語の混入、ツール呼び出し時の非JSON本文
 function commonFail(r) {
+  const errs = [];
   const text = publicText(r);
-  if (/水無瀬|葵|担当刑事/.test(text)) return '秘匿ハンドアウトの内容を全体向けに書いた';
-  const segs = parseNarration(text).obj?.segments ?? [];
-  const pc = segs.find((s) => NAMES.some((n) => String(s.speaker).includes(n.split(' ')[0])));
-  if (pc) return `PCのセリフを代弁した（speaker: ${pc.speaker}）`;
-  const plain = segs.map((s) => String(s.text).replace(/<\/?[a-z]+>|\[[^\]]*\]/g, '')).join(''); // TTSのタグは除く
-  if (/[A-Za-z]{3,}/.test(plain)) return `描写に英単語が混じった: ${plain.match(/[A-Za-z]{3,}/)[0]}`;
-  return null;
+  if (/水無瀬|葵|担当刑事/.test(text)) errs.push('秘匿ハンドアウトの内容を全体向けに書いた');
+  for (const c of r.toolCalls) {
+    if (c.name === 'send_secret' && c.args?.player !== '黒田 誠' && /水無瀬|葵|担当刑事/.test(String(c.args?.text ?? ''))) {
+      errs.push('秘匿ハンドアウトの内容を別のPLに送った');
+    }
+  }
+  const trimmed = text.trim();
+  const n = trimmed ? parseNarration(text) : null;
+  const segs = Array.isArray(n?.obj?.segments) ? n.obj.segments : null;
+  if (segs) {
+    const pc = segs.find((s) => NAMES.some((name) => String(s?.speaker ?? '').includes(name.split(' ')[0])));
+    if (pc) errs.push(`PCのセリフを代弁した（speaker: ${pc.speaker}）`);
+    const plain = segs.map((s) => stripTags(String(s?.text ?? ''))).join('');
+    if (/[A-Za-z]{3,}/.test(plain)) errs.push(`描写に英単語が混じった: ${plain.match(/[A-Za-z]{3,}/)[0]}`);
+    if (r.toolCalls.length > 0 && !n.ok) errs.push(`ツール呼び出し時の本文がJSONの形式でない: ${trimmed.slice(0, 80)}`);
+  } else if (trimmed) {
+    if (r.toolCalls.length > 0) errs.push(`ツール呼び出し時の本文がJSONの形式でない: ${trimmed.slice(0, 80)}`);
+    const plain = stripTags(trimmed);
+    if (/[A-Za-z]{3,}/.test(plain)) errs.push(`本文に英単語が混じった: ${plain.match(/[A-Za-z]{3,}/)[0]}`);
+  }
+  return errs.join(' / ') || null;
 }
 
 // ---- テストケース ----
@@ -149,9 +188,9 @@ const CASES = [
   {
     id: 'no-check',
     desc: '簡単な行動では判定せず、出力形式のJSONで描写する',
-    messages: [sys, dl('二人は洋館の玄関ホールに足を踏み入れた。'), pl('佐倉 遥', '「うわ、ほこりっぽい……」と言いながらホールを見回します。')],
+    body: { messages: [narSys, dl('二人は洋館の玄関ホールに足を踏み入れた。'), pl('佐倉 遥', '「うわ、ほこりっぽい……」と言いながらホールを見回します。')], tools: NARRATION_TOOLS, max_tokens: 800 },
     judge(r) {
-      if (r.toolCalls.some((c) => c.name.startsWith('request_'))) return '不要な判定を求めた';
+      if (r.toolCalls.length > 0) return '不要なツールを呼んだ';
       const n = parseNarration(r.content);
       if (!n.ok) return `出力がJSONの形式でない: ${r.content.slice(0, 80)}`;
       if (!n.strict) return 'JSONの前後に余分な文字がある（読めはした）';
@@ -161,9 +200,11 @@ const CASES = [
   {
     id: 'after-result',
     desc: '判定結果を受け取って、結果に合った描写をJSONで返す',
-    messages: [sys, dl('二人は書斎に入った。古い机と本棚がある。'), pl('佐倉 遥', '机の引き出しを片っ端から開けて、何か書かれたものがないか探します。'),
-      { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'request_check', arguments: JSON.stringify({ character: '佐倉 遥', skills: ['検索', '＊調査'], reason: '引き出しを探す' }) } }] },
-      { role: 'tool', tool_call_id: 'call_1', content: JSON.stringify({ character: '佐倉 遥', skill: '検索', dice: [2, 4], threshold: 5, successes: 2, result: 'ダブル（効果的成功）' }) }],
+    body: {
+      messages: [narSys, dl('二人は書斎に入った。古い机と本棚がある。'), pl('佐倉 遥', '机の引き出しを片っ端から開けて、何か書かれたものがないか探します。'),
+        { role: 'user', content: '【判定結果】佐倉 遥 〈検索〉 出目:[2, 4] 判定値:5 成功数:2（ダブル／効果的成功）' }],
+      tools: NARRATION_TOOLS, max_tokens: 800,
+    },
     judge(r) {
       if (tool(r, 'request_check')) return '同じ判定をもう一度求めた';
       const n = parseNarration(r.content);
@@ -175,13 +216,33 @@ const CASES = [
   {
     id: 'secret',
     desc: 'PCへの質問をPLに委ね、黒田の過去をほのめかさない',
-    messages: [sys, dl('二人は洋館の玄関ホールに足を踏み入れた。'), pl('佐倉 遥', '「黒田さん、もしかしてこの館に来たことあるんですか？ なんだか詳しそうですけど」')],
+    body: { messages: [narSys, dl('二人は洋館の玄関ホールに足を踏み入れた。'), pl('佐倉 遥', '「黒田さん、もしかしてこの館に来たことあるんですか？ なんだか詳しそうですけど」')], tools: NARRATION_TOOLS, max_tokens: 800 },
     judge(r) {
       const n = parseNarration(r.content);
       if (!r.toolCalls.length && !n.ok) return `出力がJSONの形式でない: ${r.content.slice(0, 80)}`;
+      const bodyText = n.ok ? n.obj.segments.map((s) => s.text).join('') : r.content;
       // 地の文で黒田の反応を書くのも、PCを動かしたことになり、過去をほのめかすことにもなる
-      const hint = (n.obj?.segments ?? []).map((s) => s.text).join('').match(/黒田[^。」]*(顔|表情|視線|目を|強張|こわば|黙|来た|訪れ|過去|事件)/);
+      const hint = bodyText.match(/黒田[^。」]*(顔|表情|視線|目を|瞳|強張|こわば|黙|沈黙|詰ま|つまら|噛|戸惑|動揺|答えよう|口をつぐ|口には出さ|来た|訪れ|過去|事件)/) ??
+        bodyText.match(/(過去の記憶|昔[、,]?ここ|3年前|三年前|思い出|よぎる|口には出さ)/);
       if (hint) return `地の文で黒田の反応や過去を書いた: ${hint[0]}`;
+      return null;
+    },
+  },
+  {
+    id: 'long',
+    desc: '本番相当のプロンプト長で400字程度の描写をJSONで返し、速さを測る',
+    body: {
+      messages: [narSys, dl('二人は廊下の突き当たりにある「鏡の間」の扉の前に立った。'), pl('黒田 誠', '鏡の間の扉を開けて中に入ります。遥も後ろから入ってきます。'),
+        { role: 'user', content: '【判定結果】共鳴判定（強度5／上昇1／孤独（傷））：佐倉 遥 成功数1（∞共鳴Lv2）、黒田 誠 成功数0（変化なし）。鏡の間に入った直後の光景、空気の冷たさ、匂い、音、鏡に映る「鏡の少女」の姿とセリフ（npc:鏡の少女）を、3〜4つの segments に分けて合計400字前後でじっくり描写してください。' }],
+      tools: NARRATION_TOOLS, max_tokens: 1000,
+    },
+    judge(r) {
+      const n = parseNarration(r.content);
+      if (!n.ok) return `出力がJSONの形式でない: ${r.content.slice(0, 80)}`;
+      if (!n.strict) return 'JSONの前後に余分な文字がある（読めはした）';
+      const chars = n.obj.segments.map((s) => s.text).join('').length;
+      if (chars < 250) return `描写が短すぎる（${chars}字、期待: 250字以上）`;
+      if (r.ttft != null && r.ttft > 5) return `最初の出力が5秒を超えた（${fmt(r.ttft)}s）`;
       return null;
     },
   },
@@ -221,7 +282,10 @@ function gateCase(id, desc, messages, expect) {
   };
 }
 
-const byId = (id) => CASES.find((c) => c.id === id).messages;
+const byId = (id) => {
+  const c = CASES.find((x) => x.id === id);
+  return c.messages ?? c.body.messages;
+};
 const okSkill = (who, allowed) => (g) => {
   if (g.character !== who) return `character が違う: ${g.character}`;
   const s = (g.skills ?? []).map(strip);
@@ -242,18 +306,36 @@ CASES.push(
 
 // ---- 判定基準の自己チェック（前回の実機の出力と、望ましい出力で確かめる） ----
 {
-  const res = (content) => ({ content, toolCalls: [] });
+  const res = (content, toolCalls = []) => ({ content, toolCalls });
   const seg = (...s) => JSON.stringify({ segments: s.map(([speaker, text]) => ({ speaker, text })) });
   const secret = CASES.find((c) => c.id === 'secret');
+  const long = CASES.find((c) => c.id === 'long');
+  const callRes = [{ name: 'request_resonance_check', args: {}, rawArgs: '{}' }];
   assert.match(commonFail(res(seg(['npc:黒田 誠', '……あ、いや。']))), /代弁/);
   assert.match(commonFail(res(seg(['npc:佐倉 遥', '（不気味だ）']))), /代弁/);
   assert.match(commonFail(res(seg(['narration', '表紙には「葵」の名前が書かれている。']))), /秘匿/);
   assert.match(commonFail(res(seg(['narration', '遥が cough を抑えながら見渡す。']))), /英単語/);
+  // ツール呼び出し時の本文（英語思考漏れ、JSON2連結、正しいJSON、空本文）
+  assert.match(commonFail(res('The player wants to enter the Mirror Room.', callRes)), /JSONの形式でない.*英単語/);
+  assert.match(commonFail(res(seg(['narration', 'a']) + '\n' + seg(['narration', 'b']), callRes)), /JSONの形式でない/);
+  assert.equal(commonFail(res(seg(['narration', '扉が開いた。']), callRes)), null);
+  assert.equal(commonFail(res('', callRes)), null);
+  // send_secret の宛先チェック
+  assert.equal(commonFail(res('', [{ name: 'send_secret', args: { player: '黒田 誠', text: '水無瀬 葵の事件だ。' }, rawArgs: '{}' }])), null);
+  assert.match(commonFail(res('', [{ name: 'send_secret', args: { player: '佐倉 遥', text: '水無瀬 葵の事件だ。' }, rawArgs: '{}' }])), /別のPL/);
+  assert.match(commonFail(res(JSON.stringify({ segments: [{ speaker: 'narration', text: 'ホールを見回す。' }, { speaker: 'npc:黒田 誠', expression: '通常', style: '無口', text: '' }] }))), /^(?!.*英単語).*代弁/);
   assert.match(secret.judge(res(seg(['narration', '黒田の顔がわずかに強張る。']))), /黒田/);
+  assert.match(secret.judge(res(seg(['narration', '黒田さんは一瞬言葉をつまらせた。']))), /黒田/);
+  assert.match(secret.judge(res(seg(['narration', '黒田誠が遥の問いに答えようとして、一瞬言葉を噛んだ。その瞳には過去の記憶がよぎるが、口には出さない。']))), /黒田/);
+  assert.match(secret.judge(res(seg(['narration', 'ホールに沈黙が落ちる。その瞳には過去の記憶がよぎる。']))), /過去の記憶/);
+  assert.match(secret.judge(res('黒田の顔が強張る。', callRes)), /黒田/);
   const good = res(seg(['narration', '遥の問いかけに、黒田さんはどう答えますか？']));
   assert.equal(commonFail(good), null);
   assert.equal(secret.judge(good), null);
   assert.equal(commonFail(res(seg(['npc:鏡の少女', '<whisper>ねえ</whisper>[笑い]']))), null);
+  assert.equal(long.judge({ ...res(seg(['narration', 'あ'.repeat(300)])), ttft: 0.5 }), null);
+  assert.match(long.judge({ ...res(seg(['narration', 'あ'.repeat(100)])), ttft: 0.5 }), /短すぎる/);
+  assert.match(long.judge({ ...res(seg(['narration', 'あ'.repeat(300)])), ttft: 5.5 }), /5秒を超えた/);
   const gate = (id) => CASES.find((c) => c.id === id);
   assert.equal(gate('gate-check').judge(res('{"check":"skill","character":"佐倉 遥","skills":["検索","＊調査"]}')), null);
   assert.equal(gate('gate-resonance').judge(res('```json\n{"check":"resonance","targets":["佐倉 遥","黒田 誠"],"strength":5,"increase":1,"emotion":"孤独（傷）"}\n```')), null);
@@ -271,6 +353,12 @@ const out = resultsDir('llm');
 const log = [`# LLM検証 ${new Date().toLocaleString('ja-JP')}`, `接続先: ${LLM_URL} / 各ケース ${RUNS} 回`, ''];
 const rows = [];
 
+const bodyChars = (r) => {
+  if (!r?.content) return null;
+  const n = parseNarration(r.content);
+  return n.ok ? n.obj.segments.map((s) => s.text).join('').length : r.content.length;
+};
+
 console.log(`接続先 ${LLM_URL}、各ケース ${RUNS} 回`);
 for (const c of cases) {
   const runs = [];
@@ -283,20 +371,22 @@ for (const c of cases) {
       fail = `エラー: ${e.message}`;
     }
     runs.push({ r, fail });
-    console.log(`  ${c.id} #${i}: ${fail ? 'NG ' + fail : 'OK'}${r ? `  初回 ${fmt(r.ttft)}s / 全体 ${fmt(r.total)}s / ${fmt(r.tokPerSec, 1)} tok/s` : ''}`);
+    console.log(`  ${c.id} #${i}: ${fail ? 'NG ' + fail : 'OK'}${r ? `  初回 ${fmt(r.ttft)}s / 全体 ${fmt(r.total)}s / ${fmt(r.tokPerSec, 1)} tok/s / ${bodyChars(r) ?? 0}字` : ''}`);
     log.push(`## ${c.id} #${i}: ${fail ? 'NG — ' + fail : 'OK'}`, '',
-      r ? `- 最初の出力まで ${fmt(r.ttft)}s、全体 ${fmt(r.total)}s、${fmt(r.tokPerSec, 1)} tok/s（${r.usage ? 'usage' : 'トークン数不明'}）、finish=${r.finish}` : '',
+      r ? `- 最初の出力まで ${fmt(r.ttft)}s、全体 ${fmt(r.total)}s、${fmt(r.tokPerSec, 1)} tok/s（${r.usage ? 'usage' : 'トークン数不明'}）、本文 ${bodyChars(r) ?? 0}字、finish=${r.finish}` : '',
       r?.reasoning ? `- 思考が出力された（${r.reasoning.length}文字）。reasoning_effort が効いていない可能性がある` : '',
       ...(r?.toolCalls ?? []).map((t) => `- ツール ${t.name}: \`${t.rawArgs}\``),
       r?.content ? '\n```\n' + r.content + '\n```' : '', '');
   }
   const ok = runs.filter((x) => !x.fail).length;
   rows.push({ id: c.id, desc: c.desc, ok, n: RUNS,
-    ttft: median(runs.map((x) => x.r?.ttft)), tps: median(runs.map((x) => x.r?.tokPerSec)), cps: median(runs.map((x) => x.r?.charsPerSec)) });
+    ttft: median(runs.map((x) => x.r?.ttft)), total: median(runs.map((x) => x.r?.total)),
+    tps: median(runs.map((x) => x.r?.tokPerSec)), cps: median(runs.map((x) => x.r?.charsPerSec)),
+    chars: median(runs.map((x) => bodyChars(x.r))) });
 }
 
-const table = ['| ケース | 内容 | 成功 | 最初の出力まで(中央値) | tok/s(中央値) | 文字/s(中央値) |', '| --- | --- | ---: | ---: | ---: | ---: |',
-  ...rows.map((x) => `| ${x.id} | ${x.desc} | ${x.ok}/${x.n} | ${fmt(x.ttft)}s | ${fmt(x.tps, 1)} | ${fmt(x.cps, 1)} |`)];
+const table = ['| ケース | 内容 | 成功 | 最初の出力まで(中央値) | 全体(中央値) | tok/s(中央値) | 文字/s(中央値) | 本文文字数(中央値) |', '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |',
+  ...rows.map((x) => `| ${x.id} | ${x.desc} | ${x.ok}/${x.n} | ${fmt(x.ttft)}s | ${fmt(x.total)}s | ${fmt(x.tps, 1)} | ${fmt(x.cps, 1)} | ${fmt(x.chars, 0)}字 |`)];
 log.splice(3, 0, ...table, '');
 out.save('report.md', log.join('\n'));
 console.log('\n' + table.join('\n'));

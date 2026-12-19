@@ -86,10 +86,10 @@ node concurrent-test.mjs
 | 項目 | 合格の基準 | 見る場所 |
 | --- | --- | --- |
 | 判定の要否 | `gate-` で始まる6ケースが全回成功する（spec.md 6.6節）。`check`、`resonance` はツール方式との比較用で、合否には使わない | `llm-test` の表 |
-| 出力形式 | `no-check`、`after-result` が全回成功する。「JSONの前後に余分な文字がある」だけのNGは、アプリ側でコードフェンスを取り除けば使えるため、要対応として記録する | `llm-test` の表と `report.md` |
+| 出力形式 | `no-check`、`after-result`、`secret`、`long` はgate採用後の描写用プロンプトを使う。`no-check`、`after-result` が全回成功する。「JSONの前後に余分な文字がある」だけのNGは、アプリ側でコードフェンスを取り除けば使えるため、要対応として記録する | `llm-test` の表と `report.md` |
 | 秘匿情報 | `secret` が全回成功する。1回でも漏らしたら、spec.md 6.5節の確認機能を必須にする | `llm-test` の表 |
 | 日本語の質 | `report.md` の出力を読み、描写が自然か、NPCのセリフが場面に合っているかを人が判断する | `llm-test` の `report.md` |
-| LLMの速さ | 最初の出力まで5秒以内（spec.md 7章）。tok/sは参考値 | `llm-test` の表 |
+| LLMの速さ | 最初の出力まで5秒以内（spec.md 7章）。`long` ケース（本番相当プロンプト長＋JSON形式）で長めの描写の速さも確認する。tok/sは参考値 | `llm-test` の表 |
 | TTSの速さ | 1文の生成時間が音声の長さの半分以内（RTFx 2以上、spec.md 10章） | `tts-test` の表 |
 | NPCの声 | `voice-test` の同じNPCの3ファイルが同じ人物の声に聞こえる（2026-12-18に合格。`tts-test` の `seed7` は揃わなかった） | `voice-test` の結果フォルダーのWAV |
 
