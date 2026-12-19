@@ -371,6 +371,11 @@ export const api = {
     request<{ roomId: string; state: RoomSnapshot }>('/api/rooms', { method: 'POST', body: payload }),
   joinRoom: (roomId: string, payload: unknown) =>
     request<{ roomId: string; state: RoomSnapshot }>(`/api/rooms/${roomId}/join`, { method: 'POST', body: payload }),
+  checkRoomJoin: (roomId: string, passphrase: string) =>
+    request<{ quickstart: boolean }>(`/api/rooms/${roomId}/join`, {
+      method: 'POST',
+      body: { passphrase, checkOnly: true },
+    }),
   getRoomState: (roomId: string) => request<RoomSnapshot>(`/api/rooms/${roomId}/state`),
   issueHandover: (roomId: string, targetPlayerId: string) =>
     request<{ code: string }>(`/api/rooms/${roomId}/handover`, {
@@ -386,6 +391,9 @@ export const api = {
     if (!res.ok) throw new Error('ログの書き出しに失敗しました');
     return res.text();
   },
+  closeRoom: (roomId: string) => request<{ closed: boolean }>(`/api/rooms/${roomId}`, { method: 'DELETE' }),
+  leaveRoom: (roomId: string) =>
+    request<{ left: boolean }>(`/api/rooms/${roomId}/member`, { method: 'DELETE' }),
   updateRoomMember: (roomId: string, payload: { characterId?: string | null; ngTopics?: string }) =>
     request<{ state: RoomSnapshot }>(`/api/rooms/${roomId}/member`, { method: 'PUT', body: payload }),
   updateRoomPrep: (roomId: string, payload: Record<string, unknown>) =>
@@ -433,6 +441,7 @@ export function connectRoomSocket(
     onSnapshot: (snapshot: RoomSnapshot) => void;
     onError: (message: string) => void;
     onStatus: (connected: boolean) => void;
+    onRoomClosed: () => void;
   },
 ): { send: (payload: Record<string, unknown>) => void; close: () => void } {
   let ws: WebSocket | null = null;
@@ -448,6 +457,10 @@ export function connectRoomSocket(
       const msg = JSON.parse(String(ev.data)) as { type: string; snapshot?: RoomSnapshot; message?: string };
       if (msg.type === 'snapshot' && msg.snapshot) handlers.onSnapshot(msg.snapshot);
       else if (msg.type === 'error' && msg.message) handlers.onError(msg.message);
+      else if (msg.type === 'room_closed') {
+        closed = true; // 再接続しない
+        handlers.onRoomClosed();
+      }
     };
     ws.onclose = () => {
       handlers.onStatus(false);

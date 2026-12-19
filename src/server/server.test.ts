@@ -238,6 +238,21 @@ test('HTTP + WebSocket + SQLite 結合テスト', async (t) => {
     200,
   );
 
+  // 参加前の確認・退室・ルーム削除
+  const joinBody = { passphrase: 'secret-word', role: 'spectator' };
+  assert.equal((await api(baseUrl, `/api/rooms/${roomId}/join`, { method: 'POST', token: pl1Token, body: { passphrase: 'wrong', checkOnly: true } })).status, 403);
+  const check = await api(baseUrl, `/api/rooms/${roomId}/join`, { method: 'POST', token: pl1Token, body: { passphrase: 'secret-word', checkOnly: true } });
+  assert.equal(check.data.quickstart, false);
+  assert.equal((await api(baseUrl, `/api/rooms/${roomId}/member`, { method: 'DELETE', token: hostToken })).status, 400);
+  assert.equal((await api(baseUrl, `/api/rooms/${roomId}/member`, { method: 'DELETE', token: specToken })).status, 200);
+  assert.equal((await api(baseUrl, `/api/rooms/${roomId}/state`, { token: specToken })).status, 403);
+  assert.equal((await api(baseUrl, `/api/rooms/${roomId}/join`, { method: 'POST', token: specToken, body: joinBody })).status, 200);
+  assert.equal((await api(baseUrl, `/api/rooms/${roomId}`, { method: 'DELETE', token: pl1Token })).status, 403);
+  const tmpRoom = await api(baseUrl, '/api/rooms', { method: 'POST', token: hostToken, body: { title: '閉じる館', sceneTitle: 'x', passphrase: 'p' } });
+  const tmpId = tmpRoom.data.roomId as string;
+  assert.equal((await api(baseUrl, `/api/rooms/${tmpId}`, { method: 'DELETE', token: hostToken })).status, 200);
+  assert.equal((await api(baseUrl, `/api/rooms/${tmpId}/state`, { token: hostToken })).status, 404);
+
   // セッション進行中はキャラ編集不可（409）
   const editBlocked = await api(baseUrl, `/api/characters/${char1Id}`, {
     method: 'PUT',

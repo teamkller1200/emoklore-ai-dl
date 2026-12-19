@@ -1610,7 +1610,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
             const abilities = (body.abilities ?? JSON.parse(row.abilities_json)) as Abilities;
             const skills = (Array.isArray(body.skills) ? body.skills : JSON.parse(row.skills_json)) as CharacterSkill[];
             const emotions = (body.emotions ?? JSON.parse(row.emotions_json)) as ResonanceEmotions;
-            const validation = validateCharacterCreation({ abilities, skills, emotions });
+            const validation = validateCharacterCreation({ abilities, skills, emotions }, { quickStart: Boolean(body.quickStart) });
             if (!validation.valid) {
               sendJson(res, 400, { error: '作成ルールを満たしていません', validation });
               return;
@@ -1782,6 +1782,11 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
               sendJson(res, 403, { error: '合言葉が違います' });
               return;
             }
+            // 参加せずに合言葉とクイックスタートの有無だけを確かめる（ウィザードで共鳴者を作る前の確認用）
+            if (body.checkOnly === true) {
+              sendJson(res, 200, { quickstart: Boolean(session.quickstart) });
+              return;
+            }
             const existing = getMember(roomId, player.id);
             const role: MemberRole = existing?.role === 'host'
               ? 'host'
@@ -1823,6 +1828,39 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
           const member = getMember(roomId, player.id);
           if (!member) {
             sendJson(res, 403, { error: 'このルームに参加していません' });
+            return;
+          }
+
+          if (method === 'DELETE' && !sub) {
+            if (member.role !== 'host') {
+              sendJson(res, 403, { error: 'ホストのみ操作できます' });
+              return;
+            }
+            // 応答生成中に消すと、AIが削除済みのルームへ書き込もうとするため
+            if (aiEngine.getStatus(roomId).busy) {
+              sendJson(res, 409, { error: 'AI-DLが応答中です。終わってから閉じてください' });
+              return;
+            }
+            db.prepare('DELETE FROM sessions WHERE id = ?').run(roomId);
+            for (const [ws, meta] of wsClients.entries()) {
+              if (meta.roomId !== roomId) continue;
+              ws.send(JSON.stringify({ type: 'room_closed' }));
+              ws.close();
+            }
+            sendJson(res, 200, { closed: true });
+            return;
+          }
+
+          if (method === 'DELETE' && sub === 'member') {
+            // ホストが抜けるとルームを進行する人がいなくなるため、ホストは抜けられない
+            if (member.role === 'host') {
+              sendJson(res, 400, { error: 'ホストはルームから抜けられません' });
+              return;
+            }
+            db.prepare('DELETE FROM session_members WHERE session_id = ? AND player_id = ?').run(roomId, player.id);
+            rebuildSessionState(db, roomId);
+            broadcastSnapshot(roomId);
+            sendJson(res, 200, { left: true });
             return;
           }
 

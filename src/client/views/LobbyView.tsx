@@ -26,6 +26,7 @@ interface LobbyViewProps {
   onOpenRoom: (roomId: string) => void;
   onNewCharacter: () => void;
   onEditCharacter: (character: SavedCharacter) => void;
+  onCreateCharacterForRoom: (join: { roomId: string; passphrase: string; ngTopics: string }, quickStart: boolean) => void;
 }
 
 function emotionCategory(name: string): string {
@@ -115,11 +116,40 @@ export function LobbyView(props: LobbyViewProps) {
     }
   };
 
+  const handleOpenRoom = async (roomId: string) => {
+    setError('');
+    try {
+      await api.getRoomState(roomId);
+      props.onOpenRoom(roomId);
+    } catch (err) {
+      // 閉じられたルームや、抜けたルームは一覧からも外す
+      setError(err instanceof Error ? err.message : 'ルームを開けませんでした');
+      await props.onRefresh();
+    }
+  };
+
+  const handleLeaveRoom = async (roomId: string, title: string) => {
+    if (!window.confirm(`「${title}」から抜けますか？ 再び入るには合言葉が必要です。`)) return;
+    setError('');
+    try {
+      await api.leaveRoom(roomId);
+      await props.onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'ルームから抜けられませんでした');
+    }
+  };
+
   const handleJoinRoom = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     try {
       const rid = joinRoomId.trim();
+      // 共鳴者が1つもないPLは、参加せずにウィザードで作る。保存したあとで参加する
+      if (joinRole === 'pl' && props.characters.length === 0) {
+        const { quickstart: qs } = await api.checkRoomJoin(rid, joinPass);
+        props.onCreateCharacterForRoom({ roomId: rid, passphrase: joinPass, ngTopics }, qs);
+        return;
+      }
       await api.joinRoom(rid, {
         passphrase: joinPass,
         role: joinRole,
@@ -314,9 +344,16 @@ export function LobbyView(props: LobbyViewProps) {
                         </div>
                         <div style={{ fontSize: 12, color: 'var(--text-dim)' }}>ルームID: {r.id}</div>
                       </div>
-                      <button className="btn btn-white" type="button" onClick={() => props.onOpenRoom(r.id)}>
-                        開く
-                      </button>
+                      <div style={{ display: 'flex', gap: 8 }}>
+                        <button className="btn btn-white" type="button" onClick={() => void handleOpenRoom(r.id)}>
+                          開く
+                        </button>
+                        {r.role !== 'host' && (
+                          <button className="btn" type="button" onClick={() => void handleLeaveRoom(r.id, r.title)}>
+                            抜ける
+                          </button>
+                        )}
+                      </div>
                     </div>
                   ))
                 )}

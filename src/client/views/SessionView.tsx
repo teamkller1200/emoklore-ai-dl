@@ -184,6 +184,7 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
       },
       onError: (msg) => setError(msg),
       onStatus: (ok) => setConnected(ok),
+      onRoomClosed: () => onExit(),
     });
     socketRef.current = conn;
     return () => {
@@ -309,6 +310,15 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
       URL.revokeObjectURL(url);
     } catch (err) {
       setError(err instanceof Error ? err.message : '書き出しに失敗しました');
+    }
+  };
+
+  const handleCloseRoom = async () => {
+    if (!window.confirm('ルームを閉じると、ログと記憶がすべて削除され、元に戻せません。閉じますか？')) return;
+    try {
+      await api.closeRoom(roomId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'ルームを閉じられませんでした');
     }
   };
 
@@ -1653,6 +1663,13 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                       </button>
                     ))}
                   </div>
+                </div>
+                <div className="card">
+                  <div style={{ fontWeight: 700 }}>ルームを閉じる</div>
+                  <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+                    ログ、キャラクターの割り当て、記憶をすべて削除します。元に戻せません。書き出しが必要なら先に済ませてください。
+                  </div>
+                  <button className="btn" type="button" onClick={() => void handleCloseRoom()}>ルームを閉じる</button>
                 </div>
                 <div className="card">
                   <div style={{ fontWeight: 700 }}>PLブラウザ引き継ぎコード発行</div>

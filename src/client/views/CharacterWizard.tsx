@@ -23,7 +23,9 @@ import { api, type CharacterProfile, type SavedCharacter } from '../api.ts';
 
 interface CharacterWizardProps {
   initial?: SavedCharacter | null;
-  onSaved: () => Promise<void>;
+  // クイックスタートのルームでは、技能と共鳴感情の段階を省く（spec.md 3.11節）
+  quickStart?: boolean;
+  onSaved: (saved: SavedCharacter) => Promise<void>;
   onCancel: () => void;
 }
 
@@ -89,7 +91,7 @@ function buildSkillRuleText(skill: SkillDef, baseName?: string): string {
   return parts.join(' ／ ');
 }
 
-export function CharacterWizard({ initial, onSaved, onCancel }: CharacterWizardProps) {
+export function CharacterWizard({ initial, quickStart = false, onSaved, onCancel }: CharacterWizardProps) {
   const [step, setStep] = useState(initial ? 3 : 0);
   const [name, setName] = useState(initial?.name ?? '');
   const [profile, setProfile] = useState<CharacterProfile>(initial?.profile ?? {});
@@ -118,8 +120,8 @@ export function CharacterWizard({ initial, onSaved, onCancel }: CharacterWizardP
   );
   const left = SKILL_POINTS_BUDGET - spent;
   const validation = useMemo(
-    () => validateCharacterCreation({ abilities, skills, emotions }),
-    [abilities, skills, emotions],
+    () => validateCharacterCreation({ abilities, skills, emotions }, { quickStart }),
+    [abilities, skills, emotions, quickStart],
   );
 
   const setSimpleSkill = (skill: SkillDef, level: number, chosenAbility?: AbilityKey) => {
@@ -196,10 +198,12 @@ export function CharacterWizard({ initial, onSaved, onCancel }: CharacterWizardP
         skills,
         emotions,
         avatarUrl,
+        quickStart,
       };
-      if (initial) await api.updateCharacter(initial.id, payload);
-      else await api.createCharacter(payload);
-      await onSaved();
+      const res = initial
+        ? await api.updateCharacter(initial.id, payload)
+        : await api.createCharacter(payload);
+      await onSaved(res.character);
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存に失敗しました');
     } finally {
@@ -223,7 +227,7 @@ export function CharacterWizard({ initial, onSaved, onCancel }: CharacterWizardP
                 : '内容を確認して保存';
 
   const nextAction = () => {
-    if (step < 6) setStep(step + 1);
+    if (step < 6) setStep(quickStart && step === 2 ? 5 : step + 1);
     else void handleSave();
   };
 
@@ -240,16 +244,19 @@ export function CharacterWizard({ initial, onSaved, onCancel }: CharacterWizardP
             </div>
             <h1 className="wizard-h1">{stepHeading}</h1>
           </div>
-          <div className="points-box">
-            <span style={{ fontSize: 13, color: 'var(--text-muted)' }}>残り技能ポイント</span>
-            <span className="points-num">{left}</span>
-            <span style={{ fontSize: 14, color: 'var(--text-muted)' }}>/ {SKILL_POINTS_BUDGET}</span>
-          </div>
+          {!quickStart && (
+            <div className="points-box">
+              <span style={{ fontSize: 13, color: 'var(--text-muted)' }}>残り技能ポイント</span>
+              <span className="points-num">{left}</span>
+              <span style={{ fontSize: 14, color: 'var(--text-muted)' }}>/ {SKILL_POINTS_BUDGET}</span>
+            </div>
+          )}
           <button className="btn" type="button" onClick={onCancel}>ロビーへ戻る</button>
         </header>
 
         <nav aria-label="作成の段階" className="step-nav">
           {STEP_TITLES.map((title, idx) => {
+            if (quickStart && (idx === 3 || idx === 4)) return null;
             const label =
               idx === 1
                 ? `${idx + 1} ${title} ${abilitySum}/25`

@@ -15,7 +15,7 @@ import { SessionView } from './views/SessionView.tsx';
 
 type ViewState =
   | { kind: 'lobby' }
-  | { kind: 'wizard'; editing: SavedCharacter | null }
+  | { kind: 'wizard'; editing: SavedCharacter | null; join?: { roomId: string; passphrase: string; ngTopics: string }; quickStart?: boolean }
   | { kind: 'session'; roomId: string };
 
 export function App() {
@@ -60,6 +60,16 @@ export function App() {
       .finally(() => setBooting(false));
   }, [refresh]);
 
+  // タブに戻ったとき、ほかの人が閉じたルームを一覧から外す
+  useEffect(() => {
+    if (!player || view.kind !== 'lobby') return;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void refresh().catch(() => {});
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [player, view.kind, refresh]);
+
   if (booting) {
     return (
       <div className="page-shell">
@@ -72,9 +82,19 @@ export function App() {
     return (
       <CharacterWizard
         initial={view.editing}
-        onSaved={async () => {
+        quickStart={view.quickStart ?? false}
+        onSaved={async (saved) => {
+          // 参加前に作った共鳴者を指定して、ここで初めてルームに参加する
+          if (view.join) {
+            await api.joinRoom(view.join.roomId, {
+              passphrase: view.join.passphrase,
+              role: 'pl',
+              characterId: saved.id,
+              ngTopics: view.join.ngTopics,
+            });
+          }
           await refresh();
-          setView({ kind: 'lobby' });
+          setView(view.join ? { kind: 'session', roomId: view.join.roomId } : { kind: 'lobby' });
         }}
         onCancel={() => setView({ kind: 'lobby' })}
       />
@@ -109,6 +129,8 @@ export function App() {
       onOpenRoom={(roomId) => setView({ kind: 'session', roomId })}
       onNewCharacter={() => setView({ kind: 'wizard', editing: null })}
       onEditCharacter={(character) => setView({ kind: 'wizard', editing: character })}
+      onCreateCharacterForRoom={(join, quickStart) =>
+        setView({ kind: 'wizard', editing: null, join, quickStart })}
     />
   );
 }
