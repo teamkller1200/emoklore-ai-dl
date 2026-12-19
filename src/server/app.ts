@@ -32,7 +32,9 @@ import type {
 import { testLlmConnection } from './ai/client.ts';
 import { AiDlEngine } from './ai/engine.ts';
 import { deleteMemory, listMemories, summarizeMemory, upsertMemory, type MemoryKind } from './ai/memory.ts';
+import { draftScenarioFromText } from './ai/scenario-draft.ts';
 import {
+  DEFAULT_SESSION_AI_CONFIG,
   buildRuntimeConfigFromInput,
   createLlmPreset,
   deleteLlmPreset,
@@ -1334,6 +1336,24 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
           const runtime = buildRuntimeConfigFromInput(db, body);
           const result = await testLlmConnection(runtime);
           sendJson(res, 200, result);
+          return;
+        }
+
+        // シナリオ本文から登録用の項目をLLMで作る（保存はしない）
+        if (method === 'POST' && path === '/api/scenarios/draft') {
+          const body = await readJsonBody(req);
+          const text = typeof body.text === 'string' ? body.text : '';
+          if (!text.trim()) {
+            sendJson(res, 400, { error: 'シナリオ本文が空です' });
+            return;
+          }
+          const runtime = resolvePresetForPurpose(db, DEFAULT_SESSION_AI_CONFIG, 'draft');
+          const fallbackTitle = typeof body.fallbackTitle === 'string' ? body.fallbackTitle : '無題のシナリオ';
+          try {
+            sendJson(res, 200, { draft: await draftScenarioFromText(runtime, text, fallbackTitle) });
+          } catch (err) {
+            sendJson(res, 502, { error: err instanceof Error ? err.message : 'LLMでの下書き作成に失敗しました' });
+          }
           return;
         }
 

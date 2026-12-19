@@ -410,6 +410,11 @@ export const api = {
   listScenarios: () => request<{ scenarios: ScenarioSummaryItem[] }>('/api/scenarios'),
   createScenario: (payload: Record<string, unknown>) =>
     request<{ scenario: ScenarioSummaryItem }>('/api/scenarios', { method: 'POST', body: payload }),
+  draftScenario: (text: string, fallbackTitle: string) =>
+    request<{ draft: Pick<ScenarioSummaryItem, 'npcs' | 'mysteries' | 'title' | 'summary' | 'publicHandout'> }>(
+      '/api/scenarios/draft',
+      { method: 'POST', body: { text, fallbackTitle } },
+    ),
   updateScenario: (id: string, payload: Record<string, unknown>) =>
     request<{ scenario: ScenarioSummaryItem }>(`/api/scenarios/${id}`, { method: 'PUT', body: payload }),
   deleteScenario: (id: string) =>
