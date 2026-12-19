@@ -287,10 +287,9 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
     setMsgText('');
   };
 
-  const handleCopyInvite = async () => {
-    const inviteUrl = `${location.origin}/?room=${encodeURIComponent(roomId)}`;
-    await navigator.clipboard.writeText(inviteUrl);
-    setNotice('招待URLをコピーしました');
+  const handleCopyRoomId = async () => {
+    await navigator.clipboard.writeText(roomId);
+    setNotice('セッションIDをコピーしました');
   };
 
   const handleExportLog = async (format: 'txt' | 'html', includeSecrets: boolean) => {
@@ -551,7 +550,7 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
           {connected ? '接続中' : '再接続中…'}
         </div>
         <div style={{ flex: 1 }} />
-        <button className="btn" type="button" onClick={() => void handleCopyInvite()}>招待URLコピー</button>
+        <button className="btn" type="button" onClick={() => void handleCopyRoomId()}>セッションIDコピー</button>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: 'var(--text-muted)' }}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
             <path d="M11 5 6 9H2v6h4l5 4V5z" />
