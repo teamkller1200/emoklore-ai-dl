@@ -287,7 +287,7 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
 
   const handleChatSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!msgText.trim()) return;
+    if (snapshot.aiStatus.busy || !msgText.trim()) return;
     send({ type: 'chat', kind: msgKind, text: msgText.trim() });
     setMsgText('');
   };
@@ -828,10 +828,13 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                   placeholder={CHAT_KIND_META[msgKind].placeholder(selfChar?.name)}
                   value={msgText}
                   onChange={(e) => setMsgText(e.target.value)}
+                  disabled={snapshot.aiStatus.busy}
                 />
-                <button className="btn btn-white" type="submit" style={{ padding: '0 22px' }}>送る</button>
+                <button className="btn btn-white" type="submit" style={{ padding: '0 22px' }} disabled={snapshot.aiStatus.busy}>送る</button>
                 <div style={{ flexBasis: '100%', fontSize: 12, color: 'var(--text-muted)' }}>
-                  {snapshot.aiConfig.aiDlEnabled
+                  {snapshot.aiStatus.busy
+                    ? 'AI-DLが生成中です。終わるまでメッセージを送れません。'
+                    : snapshot.aiConfig.aiDlEnabled
                     ? 'RP以外（行動宣言・DLへ秘密・ルール質問）を送るとAI-DLへ渡ります（ボイスチャットの会話は届きません）'
                     : `行動宣言 ${snapshot.declarationCount}/${snapshot.declarationTargetCount}人 ／ 全員そろうとDLへ進みます（ボイスチャットの会話は届きません）`}
                 </div>

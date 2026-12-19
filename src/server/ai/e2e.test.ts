@@ -66,16 +66,18 @@ class WsClient {
   }
 }
 
+type MockReply = { content?: string; toolCalls?: Array<{ id: string; name: string; args: JsonObj }> };
+
 function startMockLlm(): Promise<{
   server: Server;
   url: string;
-  setHandler: (fn: (body: JsonObj, callNo: number) => { content?: string; toolCalls?: Array<{ id: string; name: string; args: JsonObj }> }) => void;
+  setHandler: (fn: (body: JsonObj, callNo: number) => MockReply | Promise<MockReply>) => void;
   resetCount: () => void;
   requests: JsonObj[];
 }> {
   let count = 0;
   const requests: JsonObj[] = [];
-  let handler = (_body: JsonObj, _n: number): { content?: string; toolCalls?: Array<{ id: string; name: string; args: JsonObj }> } => ({
+  let handler = (_body: JsonObj, _n: number): MockReply | Promise<MockReply> => ({
     content: '{"segments":[{"speaker":"narration","text":"テスト描写。"}]}',
   });
 
@@ -85,7 +87,7 @@ function startMockLlm(): Promise<{
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as JsonObj;
     requests.push(body);
     count++;
-    const reply = handler(body, count);
+    const reply = await handler(body, count);
 
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -471,6 +473,14 @@ test('AI-DL E2E: RP以外は送信直後にAI-DLへ渡り、RPは渡らない', 
   await Promise.all([hostWs.next(), pl1Ws.next(), pl2Ws.next()]);
 
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const waitIdle = async () => {
+    for (let i = 0; i < 100; i++) {
+      const st = await api(baseUrl, `/api/rooms/${roomId}/state`, { token: hostToken });
+      if ((st.data.aiStatus as JsonObj).busy === false) return;
+      await sleep(20);
+    }
+    throw new Error('AI-DLが待機状態になりません');
+  };
   const hasText = (m: JsonObj, text: string) => m.type === 'snapshot' && JSON.stringify((m.snapshot as JsonObj).events).includes(text);
 
   mock.setHandler((body) => {
@@ -494,6 +504,36 @@ test('AI-DL E2E: RP以外は送信直後にAI-DLへ渡り、RPは渡らない', 
   pl1Ws.send({ type: 'chat', kind: 'action', text: '扉を調べます' });
   await pl2Ws.next((m) => hasText(m, '行動への描写です。'));
   assert.ok(mock.requests.length > before);
+  await waitIdle();
+
+  // AI-DL生成中はチャットを受け付けない
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  mock.setHandler(async (body) => {
+    const msgs = body.messages as JsonObj[];
+    const sys = String((msgs[0] ?? {}).content ?? '');
+    if (sys.includes('判定係')) return { content: '{"check":"none"}' };
+    await gate;
+    return { content: '{"segments":[{"speaker":"narration","text":"遅い描写です。"}]}' };
+  });
+  pl1Ws.send({ type: 'chat', kind: 'action', text: '遅い描写' });
+  await hostWs.next((m) => m.type === 'snapshot' && ((m.snapshot as JsonObj).aiStatus as JsonObj).busy === true);
+  pl2Ws.send({ type: 'chat', kind: 'rp', text: '生成中のRP' });
+  const busyErr = await pl2Ws.next((m) => m.type === 'error');
+  assert.match(String(busyErr.message), /生成中/);
+  release();
+  const afterBusy = await hostWs.next((m) => hasText(m, '遅い描写です。'));
+  assert.equal(JSON.stringify((afterBusy.snapshot as JsonObj).events).includes('生成中のRP'), false);
+  await waitIdle();
+  mock.setHandler((body) => {
+    const msgs = body.messages as JsonObj[];
+    const sys = String((msgs[0] ?? {}).content ?? '');
+    const user = String((msgs[msgs.length - 1] ?? {}).content ?? '');
+    if (sys.includes('判定係')) return { content: '{"check":"none"}' };
+    if (user.includes('個別返信')) return { content: '{"segments":[{"speaker":"narration","text":"ひみつの返答です。"}]}' };
+    if (user.includes('ルール質問への回答')) return { content: '{"segments":[{"speaker":"narration","text":"ルール回答です。"}]}' };
+    return { content: '{"segments":[{"speaker":"narration","text":"行動への描写です。"}]}' };
+  });
 
   // 秘密メッセージは送信元PLとホストだけに返る
   pl1Ws.send({ type: 'chat', kind: 'secret_to_dl', text: '実は鍵を持っています' });
@@ -503,6 +543,7 @@ test('AI-DL E2E: RP以外は送信直後にAI-DLへ渡り、RPは渡らない', 
   await hostWs.next((m) => hasText(m, 'ひみつの返答です。'));
   await sleep(200);
   assert.equal(pl2Ws.queue.some((m) => JSON.stringify(m).includes('ひみつの返答です。')), false);
+  await waitIdle();
 
   // ルール質問は判定待ち中でも回答され、isRuleAnswer が付く
   hostWs.send({ type: 'request_check', kind: 'skill', targetPlayerId: (pl1Reg.data.player as JsonObj).id, skillId: 'kikimimi', reason: '確認' });

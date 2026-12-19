@@ -522,6 +522,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
 
     try {
       if (actionType === 'chat') {
+        if (aiEngine.getStatus(meta.roomId).busy) throw new Error('AI-DLが生成中です。終わるまで送れません');
         if (isSpectator) throw new Error('観戦者は発言できません');
         const kind = msg.kind;
         const text = typeof msg.text === 'string' ? msg.text.trim() : '';
