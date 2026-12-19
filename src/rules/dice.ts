@@ -86,6 +86,9 @@ export function rollFormula(
   formula: string,
   rng: Rng = cryptoRng,
 ): { rolls: number[]; total: number } {
+  if (/^\s*\d+\s*$/.test(formula)) {
+    return { rolls: [], total: Number(formula.trim()) };
+  }
   const m = /^\s*(?:(\d+)[dD](\d+))?(?:\s*([+\-*])\s*(\d+))?\s*$/.exec(formula);
   if (!m || (!m[1] && !m[4])) throw new Error(`未対応のダイス式: ${formula}`);
   const count = m[1] ? Number(m[1]) : 0;

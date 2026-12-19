@@ -10,11 +10,24 @@ import {
   api,
   connectRoomSocket,
   getStoredToken,
+  type LlmPresetView,
   type MemberSummary,
+  type NarrationSegmentView,
   type RoomSnapshot,
   type SavedCharacter,
   type SessionEvent,
 } from '../api.ts';
+
+const TTS_XML_TAG_RE =
+  /<\/?(?:whisper|laugh|laughter|giggle|sigh|cry|crying|sob|gasp|scream|cough|pause|breathe|breath|yawn|snort|hum|clear_throat|emotion|style|sad|happy|angry|fear|surprised|excited|calm)>/gi;
+
+function stripTtsTags(text: string): string {
+  return text
+    .replace(TTS_XML_TAG_RE, '')
+    .replace(/\[[^\]]{1,24}\]/g, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
 
 interface SessionViewProps {
   roomId: string;
@@ -81,7 +94,41 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
   const [notice, setNotice] = useState('');
   const [volume, setVolume] = useState(70);
   const [hostOpen, setHostOpen] = useState(false);
-  const [hostTab, setHostTab] = useState<'narration' | 'check' | 'stat' | 'rewind' | 'manage'>('narration');
+  const [hostTab, setHostTab] = useState<'ai' | 'narration' | 'check' | 'stat' | 'prep' | 'memory' | 'rewind' | 'manage'>('ai');
+  const [llmPresets, setLlmPresets] = useState<LlmPresetView[]>([]);
+
+  // インライン描写編集・秘密漏れ確認編集
+  const [editingNarrationId, setEditingNarrationId] = useState<string | null>(null);
+  const [editingNarrationJson, setEditingNarrationJson] = useState('');
+  const [approvalDraftText, setApprovalDraftText] = useState('');
+  const [approvalEventId, setApprovalEventId] = useState<string | null>(null);
+
+  // PL自身のNG題材
+  const [selfNgDraft, setSelfNgDraft] = useState('');
+
+  // ホスト操作: AI-DL・指示
+  const [dlDirective, setDlDirective] = useState('');
+  const [regenDirective, setRegenDirective] = useState('');
+
+  // ホスト操作: 準備（シナリオ更新）
+  const [prepTitle, setPrepTitle] = useState('');
+  const [prepSummary, setPrepSummary] = useState('');
+  const [prepBody, setPrepBody] = useState('');
+  const [prepPublicHandout, setPrepPublicHandout] = useState('');
+  const [prepHouseRules, setPrepHouseRules] = useState('');
+  const [prepSecrets, setPrepSecrets] = useState<Record<string, string>>({});
+
+  // ホスト操作: 記憶
+  const [newMemKind, setNewMemKind] = useState<'fact' | 'npc' | 'summary'>('fact');
+  const [newMemContent, setNewMemContent] = useState('');
+  const [editingMemId, setEditingMemId] = useState<string | null>(null);
+  const [editingMemContent, setEditingMemContent] = useState('');
+
+  // 判定依頼: 対抗用
+  const [reqOpponentPlayerId, setReqOpponentPlayerId] = useState('');
+  const [reqOpponentNpc, setReqOpponentNpc] = useState('');
+  const [reqOpponentSkillId, setReqOpponentSkillId] = useState('undo');
+  const [reqDefender, setReqDefender] = useState<'a' | 'b' | 'none'>('b');
 
   // 入力欄
   const [msgKind, setMsgKind] = useState<ChatKind>('action');
@@ -95,7 +142,7 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
   const [narText, setNarText] = useState('');
 
   // ホスト操作: 判定依頼
-  const [reqKind, setReqKind] = useState<'skill' | 'resonance'>('skill');
+  const [reqKind, setReqKind] = useState<'skill' | 'resonance' | 'opposed' | 'possession'>('skill');
   const [reqTargetId, setReqTargetId] = useState('');
   const [reqSkillId, setReqSkillId] = useState('kikimimi');
   const [reqSpecialty, setReqSpecialty] = useState('');
@@ -149,6 +196,35 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
     logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [snapshot?.events.length]);
 
+  useEffect(() => {
+    if (!snapshot) return;
+    const self = snapshot.members.find((m) => m.playerId === snapshot.viewer.playerId);
+    if (self && self.ngTopics !== undefined) setSelfNgDraft(self.ngTopics);
+  }, [snapshot?.viewer.playerId, snapshot?.members.find((m) => m.playerId === snapshot.viewer.playerId)?.ngTopics]);
+
+  useEffect(() => {
+    if (snapshot?.pendingApproval && snapshot.pendingApproval.eventId !== approvalEventId) {
+      setApprovalEventId(snapshot.pendingApproval.eventId);
+      setApprovalDraftText(JSON.stringify(snapshot.pendingApproval.segments, null, 2));
+    } else if (!snapshot?.pendingApproval && approvalEventId) {
+      setApprovalEventId(null);
+      setApprovalDraftText('');
+    }
+  }, [snapshot?.pendingApproval, approvalEventId]);
+
+  useEffect(() => {
+    if (!hostOpen || !snapshot || snapshot.viewer.role !== 'host') return;
+    void api.listLlmPresets().then((res) => setLlmPresets(res.presets)).catch(() => {});
+    if (snapshot.scenario) {
+      setPrepTitle(snapshot.scenario.title);
+      setPrepSummary(snapshot.scenario.summary);
+      setPrepBody(snapshot.scenario.body);
+    }
+    setPrepPublicHandout(snapshot.handouts.public);
+    setPrepHouseRules(snapshot.houseRules);
+    setPrepSecrets(snapshot.handouts.allSecrets ?? {});
+  }, [hostOpen, snapshot?.viewer.role]);
+
   const colorMap = useMemo(() => {
     const map = new Map<string, string>();
     snapshot?.members.forEach((m, i) => {
@@ -186,6 +262,22 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
     : null;
 
   const secretMessages = snapshot.events.filter((e) => e.type === 'dl_secret');
+  const lastNarrationId = [...snapshot.events].reverse().find((e) => e.type === 'dl_narration')?.id ?? null;
+  const lastPossessionNeedingSurrender = [...snapshot.events]
+    .reverse()
+    .find(
+      (e) =>
+        e.type === 'check_rolled' &&
+        e.payload.kind === 'possession' &&
+        !e.payload.voluntarySurrender &&
+        typeof e.payload.result === 'object' &&
+        e.payload.result !== null &&
+        (e.payload.result as { successes?: number }).successes! >= 1 &&
+        e.payload.characterId === selfChar?.id,
+    );
+  const resistancePendingForSelf = snapshot.pendingChecks.find(
+    (c) => c.targetPlayerId === snapshot.viewer.playerId && c.reason?.includes('憑依抵抗'),
+  );
 
   const send = (payload: Record<string, unknown>) => {
     setError('');
@@ -234,12 +326,13 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
   const renderEvent = (ev: SessionEvent) => {
     const p = ev.payload;
     if (ev.type === 'dl_narration') {
-      const segs = Array.isArray(p.segments) ? (p.segments as Array<{ speaker: string; expression?: string; text: string }>) : [];
+      const segs = Array.isArray(p.segments) ? (p.segments as NarrationSegmentView[]) : [];
+      const isEditingThis = editingNarrationId === ev.id;
       return (
         <div key={ev.id} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           {segs.map((seg, i) => {
             if (seg.speaker === 'narration') {
-              return <p key={i} className="narration-text">{seg.text}</p>;
+              return <p key={i} className="narration-text">{stripTtsTags(seg.text)}</p>;
             }
             const npcName = seg.speaker.replace(/^npc:/, '');
             const npc = snapshot.npcs.find((n) => n.name === npcName);
@@ -250,13 +343,69 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                 </div>
                 <div>
                   <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                    {npcName}{seg.expression ? ` ／ ${seg.expression}` : ''}
+                    {npcName}{seg.expression ? ` ／ ${seg.expression}` : ''}{p.edited ? ' ／ 編集済み' : ''}
                   </div>
-                  <div style={{ fontSize: 16 }}>{seg.text}</div>
+                  <div style={{ fontSize: 16 }}>{stripTtsTags(seg.text)}</div>
                 </div>
               </div>
             );
           })}
+          {isHost && ev.id === lastNarrationId && !isEditingThis && (
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                className="btn"
+                style={{ minHeight: 32, fontSize: 12, padding: '0 10px' }}
+                type="button"
+                disabled={snapshot.aiStatus.busy}
+                onClick={() => send({ type: 'regenerate_narration' })}
+              >
+                作り直す
+              </button>
+              <button
+                className="btn"
+                style={{ minHeight: 32, fontSize: 12, padding: '0 10px' }}
+                type="button"
+                onClick={() => {
+                  setEditingNarrationId(ev.id);
+                  setEditingNarrationJson(segs.map((s) => s.text).join('\n'));
+                }}
+              >
+                書き換え
+              </button>
+            </div>
+          )}
+          {isHost && isEditingThis && (
+            <div className="card" style={{ padding: 12 }}>
+              <textarea
+                className="textarea"
+                value={editingNarrationJson}
+                onChange={(e) => setEditingNarrationJson(e.target.value)}
+              />
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  className="btn btn-white"
+                  type="button"
+                  onClick={() => {
+                    const updated: NarrationSegmentView[] = editingNarrationJson
+                      .split('\n')
+                      .map((line) => line.trim())
+                      .filter(Boolean)
+                      .map((text, idx) => ({
+                        ...(segs[idx] ?? { speaker: 'narration' }),
+                        text,
+                      }));
+                    if (updated.length > 0) {
+                      send({ type: 'edit_narration', targetEventId: ev.id, segments: updated });
+                    }
+                    setEditingNarrationId(null);
+                  }}
+                >
+                  保存する
+                </button>
+                <button className="btn" type="button" onClick={() => setEditingNarrationId(null)}>キャンセル</button>
+              </div>
+            </div>
+          )}
         </div>
       );
     }
@@ -302,7 +451,14 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
         successes: number;
         outcomeLabel: string;
       };
-      const label = p.kind === 'resonance' ? `共鳴判定［${String(p.emotion ?? '')}］` : `〈${String(p.skillName ?? '')}〉`;
+      const label =
+        p.kind === 'resonance'
+          ? `共鳴判定［${String(p.emotion ?? '')}］`
+          : p.kind === 'possession'
+            ? `憑依判定［${String(p.emotion ?? '')}］`
+            : p.kind === 'opposed'
+              ? `対抗判定〈${String(p.skillName ?? '')}〉`
+              : `〈${String(p.skillName ?? '')}〉`;
       return (
         <div key={ev.id} className="check-log-card">
           <span style={{ color: 'var(--text-muted)' }}>判定</span>　
@@ -311,8 +467,38 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
           <span style={{ color: 'var(--text)' }}>[{r.dice.join(', ')}]</span> → 成功数{r.successes}{' '}
           <b style={{ color: '#ffffff' }}>{r.outcomeLabel}</b>
           {p.isProxy ? <span style={{ color: 'var(--text-muted)' }}>（ホスト代理）</span> : null}
-          {p.howling ? <b style={{ color: 'var(--lilac)' }}> ／ ハウリング発生</b> : null}
+          {p.opposedOutcome ? <span style={{ color: 'var(--gold)' }}> ／ {String(p.opposedOutcome)}</span> : null}
+          {p.howling ? (
+            <b style={{ color: 'var(--lilac)' }}>
+              {' '}／ ハウリング発生（1D6={String(p.howlingRoll ?? '')}{p.howlingText ? `: ${String(p.howlingText)}` : ''}）
+            </b>
+          ) : null}
           {p.deviated ? <b style={{ color: 'var(--danger-text)' }}> ／ 【逸脱】</b> : null}
+        </div>
+      );
+    }
+
+    if (ev.type === 'handout_revealed') {
+      return (
+        <div key={ev.id} className="handout-card">
+          <div style={{ fontSize: 12, color: 'var(--sky)', fontWeight: 700 }}>情報公開: {String(p.title ?? p.id ?? '')}</div>
+          <div>{String(p.text ?? '')}</div>
+        </div>
+      );
+    }
+
+    if (ev.type === 'host_notice') {
+      return (
+        <div key={ev.id} className="host-notice-card">
+          [ホスト通知] {String(p.message ?? '')}
+        </div>
+      );
+    }
+
+    if (ev.type === 'dl_instruction') {
+      return (
+        <div key={ev.id} className="host-notice-card" style={{ borderColor: 'var(--lilac)', color: 'var(--msg-secret)' }}>
+          [DLへの指示] {String(p.text ?? '')}
         </div>
       );
     }
@@ -428,6 +614,15 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
             })}
           </div>
 
+          {snapshot.round?.active && (
+            <div className="round-banner">
+              <b style={{ color: 'var(--gold)' }}>ラウンド進行中</b>
+              <span>基準: {snapshot.round.initiativeAbility}{snapshot.round.plusSkillName ? `＋〈${snapshot.round.plusSkillName}〉` : ''}</span>
+              <span>終了条件: {snapshot.round.endCondition}</span>
+              <span>行動順: {snapshot.round.order.map((o) => `${o.name}(${o.initiative})`).join(' → ')}</span>
+            </div>
+          )}
+
           <section aria-label="メインログ" className="main-log">
             {error && <div className="error-box">{error}</div>}
             {notice && <div className="stat-log-card" style={{ borderColor: 'var(--gold)', color: 'var(--gold)' }}>{notice}</div>}
@@ -444,6 +639,62 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
             <div ref={logEndRef} />
           </section>
 
+          {snapshot.aiStatus.busy && (
+            <div className="ai-status-banner">{snapshot.aiStatus.message}</div>
+          )}
+
+          {isHost && snapshot.pendingApproval && (
+            <section aria-label="秘密漏れ確認" className="approval-panel">
+              <div style={{ fontWeight: 700, color: 'var(--lilac)' }}>
+                秘密情報の混入チェックに一致しました（公開前に確認してください）
+              </div>
+              <div style={{ fontSize: 13, color: 'var(--text-sub)' }}>{snapshot.pendingApproval.reason}</div>
+              <textarea
+                className="textarea"
+                style={{ minHeight: 130, fontFamily: 'monospace', fontSize: 13 }}
+                value={approvalDraftText}
+                onChange={(e) => setApprovalDraftText(e.target.value)}
+              />
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  className="btn btn-white"
+                  type="button"
+                  onClick={() => {
+                    try {
+                      const parsed = JSON.parse(approvalDraftText) as NarrationSegmentView[];
+                      send({ type: 'approve_pending_narration', segments: parsed });
+                    } catch {
+                      setError('確認用JSONの形式が不正です');
+                    }
+                  }}
+                >
+                  編集内容で公開
+                </button>
+                <button
+                  className="btn"
+                  type="button"
+                  onClick={() => send({ type: 'approve_pending_narration' })}
+                >
+                  このまま公開
+                </button>
+                <button
+                  className="btn btn-gold"
+                  type="button"
+                  onClick={() => send({ type: 'reject_pending_narration', regenerate: true })}
+                >
+                  作り直す
+                </button>
+                <button
+                  className="btn btn-danger"
+                  type="button"
+                  onClick={() => send({ type: 'reject_pending_narration', regenerate: false })}
+                >
+                  破棄する
+                </button>
+              </div>
+            </section>
+          )}
+
           {activePending ? (
             <section aria-label="判定パネル" className="check-panel">
               <div style={{ flex: '1 1 260px' }}>
@@ -453,7 +704,11 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                 <div className="font-display" style={{ fontSize: 24, fontWeight: 800 }}>
                   {activePending.kind === 'resonance'
                     ? `共鳴判定［${activePending.emotion}］`
-                    : `〈${activePending.skillName}〉`}{' '}
+                    : activePending.kind === 'possession'
+                      ? `憑依判定［${activePending.emotion}］`
+                      : activePending.kind === 'opposed'
+                        ? `対抗判定〈${activePending.skillName}〉`
+                        : `〈${activePending.skillName}〉`}{' '}
                   {activePending.numDice ?? 0}DM&lt;={activePending.threshold ?? 0}
                 </div>
                 <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
@@ -461,6 +716,22 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                   {activePending.diceBonus ? ` ／ ダイスボーナス ${activePending.diceBonus >= 0 ? '+' : ''}${activePending.diceBonus}` : ''}
                   {activePending.usedBaseSkill ? ' ／ ベース技能で代用' : ''}
                 </div>
+                {lastPossessionNeedingSurrender && resistancePendingForSelf?.checkId === activePending.checkId && selfChar && (
+                  <button
+                    className="btn btn-danger"
+                    type="button"
+                    style={{ marginTop: 8 }}
+                    onClick={() =>
+                      send({
+                        type: 'possession_surrender',
+                        characterId: selfChar.id,
+                        cancelCheckId: activePending.checkId,
+                      })
+                    }
+                  >
+                    怪異に明け渡す（【憑依】を受け入れる）
+                  </button>
+                )}
               </div>
               <div className="dice-row">
                 {Array.from({ length: Math.max(1, activePending.numDice ?? 1) }).map((_, i) => (
@@ -550,7 +821,9 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                 />
                 <button className="btn btn-white" type="submit" style={{ padding: '0 22px' }}>送る</button>
                 <div style={{ flexBasis: '100%', fontSize: 12, color: 'var(--text-muted)' }}>
-                  行動宣言 {snapshot.declarationCount}/{snapshot.declarationTargetCount}人 ／ 全員そろうとDLへ進みます（ボイスチャットの会話は届きません）
+                  {snapshot.aiConfig.aiDlEnabled
+                    ? 'RP以外（行動宣言・DLへ秘密・ルール質問）を送るとAI-DLへ渡ります（ボイスチャットの会話は届きません）'
+                    : `行動宣言 ${snapshot.declarationCount}/${snapshot.declarationTargetCount}人 ／ 全員そろうとDLへ進みます（ボイスチャットの会話は届きません）`}
                 </div>
               </>
             )}
@@ -691,6 +964,32 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
               </div>
             ))}
           </section>
+
+          {!isSpectator && (
+            <section aria-label="配慮設定" className="secret-box" style={{ borderStyle: 'solid', borderColor: 'var(--border-strong)' }}>
+              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>扱ってほしくない感情・題材（DLのみ参照）</div>
+              <input
+                className="input"
+                style={{ minHeight: 36, fontSize: 13 }}
+                value={selfNgDraft}
+                onChange={(e) => setSelfNgDraft(e.target.value)}
+                placeholder="例: 虫、閉所、家族の喪失"
+              />
+              <button
+                className="btn"
+                style={{ minHeight: 32, fontSize: 12, alignSelf: 'flex-start' }}
+                type="button"
+                onClick={() => {
+                  void api
+                    .updateRoomMember(roomId, { ngTopics: selfNgDraft })
+                    .then(() => setNotice('配慮設定を保存しました'))
+                    .catch((err) => setError(err instanceof Error ? err.message : '保存失敗'));
+                }}
+              >
+                保存
+              </button>
+            </section>
+          )}
         </aside>
       </div>
 
@@ -703,9 +1002,12 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
               {([
+                ['ai', 'AI-DL・指示'],
                 ['narration', 'DL描写'],
                 ['check', '判定依頼'],
                 ['stat', '数値修正'],
+                ['prep', 'シナリオ・準備'],
+                ['memory', '記憶'],
                 ['rewind', '巻き戻し・秘密'],
                 ['manage', '管理・出力'],
               ] as const).map(([key, label]) => (
@@ -719,6 +1021,300 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                 </button>
               ))}
             </div>
+
+            {hostTab === 'ai' && (
+              <>
+                <div className="card">
+                  <div style={{ fontWeight: 700 }}>AI-DL設定</div>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 14 }}>
+                    <input
+                      type="checkbox"
+                      checked={snapshot.aiConfig.aiDlEnabled}
+                      onChange={(e) =>
+                        send({
+                          type: 'update_ai_config',
+                          aiConfig: { aiDlEnabled: e.target.checked },
+                        })
+                      }
+                    />
+                    AI-DLによる自動進行を有効にする
+                  </label>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 14 }}>
+                    <input
+                      type="checkbox"
+                      checked={snapshot.aiConfig.secretLeakCheck}
+                      onChange={(e) =>
+                        send({
+                          type: 'update_ai_config',
+                          aiConfig: { secretLeakCheck: e.target.checked },
+                        })
+                      }
+                    />
+                    秘匿語句の混入チェックを使う（公開前に確認）
+                  </label>
+                  {llmPresets.length > 0 && (
+                    <>
+                      <label className="label">
+                        DL本体のプリセット
+                        <select
+                          className="select"
+                          value={snapshot.aiConfig.dlPresetId ?? ''}
+                          onChange={(e) =>
+                            send({ type: 'update_ai_config', aiConfig: { dlPresetId: e.target.value || null } })
+                          }
+                        >
+                          <option value="">（既定）</option>
+                          {llmPresets.map((pr) => <option key={pr.id} value={pr.id}>{pr.name}</option>)}
+                        </select>
+                      </label>
+                      <label className="label">
+                        gateのプリセット
+                        <select
+                          className="select"
+                          value={snapshot.aiConfig.gatePresetId ?? ''}
+                          onChange={(e) =>
+                            send({ type: 'update_ai_config', aiConfig: { gatePresetId: e.target.value || null } })
+                          }
+                        >
+                          <option value="">（DL本体と同じ）</option>
+                          {llmPresets.map((pr) => <option key={pr.id} value={pr.id}>{pr.name}</option>)}
+                        </select>
+                      </label>
+                      <label className="label">
+                        要約のプリセット
+                        <select
+                          className="select"
+                          value={snapshot.aiConfig.summaryPresetId ?? ''}
+                          onChange={(e) =>
+                            send({ type: 'update_ai_config', aiConfig: { summaryPresetId: e.target.value || null } })
+                          }
+                        >
+                          <option value="">（DL本体と同じ）</option>
+                          {llmPresets.map((pr) => <option key={pr.id} value={pr.id}>{pr.name}</option>)}
+                        </select>
+                      </label>
+                    </>
+                  )}
+                  <button
+                    className="btn btn-gold"
+                    type="button"
+                    disabled={snapshot.aiStatus.busy}
+                    onClick={() => {
+                      send({ type: 'trigger_ai_turn' });
+                      setHostOpen(false);
+                    }}
+                  >
+                    今すぐAI-DLに進行させる
+                  </button>
+                </div>
+
+                <div className="card">
+                  <div style={{ fontWeight: 700 }}>DLへの非公開指示（PLには見えません）</div>
+                  <textarea
+                    className="textarea"
+                    value={dlDirective}
+                    onChange={(e) => setDlDirective(e.target.value)}
+                    placeholder="例: この場面はもっと短くまとめてください"
+                  />
+                  <button
+                    className="btn btn-white"
+                    type="button"
+                    onClick={() => {
+                      if (!dlDirective.trim()) return;
+                      send({ type: 'dl_instruction', text: dlDirective.trim() });
+                      setDlDirective('');
+                    }}
+                  >
+                    指示を保存
+                  </button>
+                </div>
+
+                <div className="card">
+                  <div style={{ fontWeight: 700 }}>直前の描写を作り直す（判定結果は変えません）</div>
+                  <input
+                    className="input"
+                    value={regenDirective}
+                    onChange={(e) => setRegenDirective(e.target.value)}
+                    placeholder="修正方針（任意）"
+                  />
+                  <button
+                    className="btn"
+                    type="button"
+                    disabled={snapshot.aiStatus.busy}
+                    onClick={() => {
+                      send({ type: 'regenerate_narration', directive: regenDirective });
+                      setRegenDirective('');
+                      setHostOpen(false);
+                    }}
+                  >
+                    作り直す
+                  </button>
+                </div>
+              </>
+            )}
+
+            {hostTab === 'prep' && (
+              <div className="card">
+                <div style={{ fontWeight: 700 }}>シナリオと秘匿ハンドアウト</div>
+                <label className="label">
+                  タイトル
+                  <input className="input" value={prepTitle} onChange={(e) => setPrepTitle(e.target.value)} />
+                </label>
+                <label className="label">
+                  概要
+                  <textarea className="textarea" value={prepSummary} onChange={(e) => setPrepSummary(e.target.value)} />
+                </label>
+                <label className="label">
+                  公開ハンドアウト
+                  <textarea className="textarea" value={prepPublicHandout} onChange={(e) => setPrepPublicHandout(e.target.value)} />
+                </label>
+                <label className="label">
+                  シナリオ本文（DLのみ）
+                  <textarea className="textarea" style={{ minHeight: 120 }} value={prepBody} onChange={(e) => setPrepBody(e.target.value)} />
+                </label>
+                <label className="label">
+                  ハウスルール
+                  <textarea className="textarea" value={prepHouseRules} onChange={(e) => setPrepHouseRules(e.target.value)} />
+                </label>
+                <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>PL別 秘匿ハンドアウト・配慮事項</div>
+                {snapshot.members.map((m) => (
+                  <div key={m.playerId} className="stat-box" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ fontSize: 13, fontWeight: 700 }}>{m.displayName}{m.character ? `（${m.character.name}）` : ''}</div>
+                    {m.ngTopics && <div style={{ fontSize: 12, color: 'var(--danger-text)' }}>NG題材: {m.ngTopics}</div>}
+                    <textarea
+                      className="textarea"
+                      style={{ minHeight: 60 }}
+                      value={prepSecrets[m.playerId] ?? ''}
+                      placeholder="秘匿ハンドアウト（該当PLとDLのみ参照）"
+                      onChange={(e) => setPrepSecrets((prev) => ({ ...prev, [m.playerId]: e.target.value }))}
+                    />
+                  </div>
+                ))}
+                <button
+                  className="btn btn-gold"
+                  type="button"
+                  onClick={() => {
+                    void api
+                      .updateRoomPrep(roomId, {
+                        scenarioTitle: prepTitle,
+                        summary: prepSummary,
+                        scenarioBody: prepBody,
+                        publicHandout: prepPublicHandout,
+                        houseRules: prepHouseRules,
+                        secretHandouts: prepSecrets,
+                      })
+                      .then(() => setNotice('準備内容を更新しました'))
+                      .catch((err) => setError(err instanceof Error ? err.message : '更新失敗'));
+                  }}
+                >
+                  準備内容を保存
+                </button>
+              </div>
+            )}
+
+            {hostTab === 'memory' && (
+              <>
+                <div className="card">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <div style={{ fontWeight: 700 }}>記憶（要約・事実・NPC）</div>
+                    <button
+                      className="btn"
+                      type="button"
+                      onClick={() => {
+                        void api
+                          .summarizeMemory(roomId)
+                          .then(() => setNotice('ログを要約しました'))
+                          .catch((err) => setError(err instanceof Error ? err.message : '要約失敗'));
+                      }}
+                    >
+                      今すぐ要約
+                    </button>
+                  </div>
+                  {(snapshot.memory ?? []).length === 0 ? (
+                    <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>記憶はまだありません。</div>
+                  ) : (
+                    (snapshot.memory ?? []).map((mem) => (
+                      <div key={mem.id} className="stat-box" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <div style={{ fontSize: 12, color: 'var(--gold)' }}>
+                          {mem.kind === 'summary' ? '要約' : mem.kind === 'npc' ? 'NPCメモ' : '確定した事実'}
+                        </div>
+                        {editingMemId === mem.id ? (
+                          <>
+                            <textarea
+                              className="textarea"
+                              value={editingMemContent}
+                              onChange={(e) => setEditingMemContent(e.target.value)}
+                            />
+                            <div style={{ display: 'flex', gap: 6 }}>
+                              <button
+                                className="btn btn-white"
+                                type="button"
+                                onClick={() => {
+                                  void api
+                                    .updateMemory(roomId, mem.id, { kind: mem.kind, content: editingMemContent })
+                                    .then(() => setEditingMemId(null))
+                                    .catch((err) => setError(err instanceof Error ? err.message : '更新失敗'));
+                                }}
+                              >
+                                保存
+                              </button>
+                              <button className="btn" type="button" onClick={() => setEditingMemId(null)}>取消</button>
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div style={{ fontSize: 13, whiteSpace: 'pre-wrap' }}>{mem.content}</div>
+                            <div style={{ display: 'flex', gap: 6 }}>
+                              <button
+                                className="btn"
+                                style={{ minHeight: 30, fontSize: 12 }}
+                                type="button"
+                                onClick={() => {
+                                  setEditingMemId(mem.id);
+                                  setEditingMemContent(mem.content);
+                                }}
+                              >
+                                編集
+                              </button>
+                              <button
+                                className="btn btn-danger"
+                                style={{ minHeight: 30, fontSize: 12 }}
+                                type="button"
+                                onClick={() => void api.deleteMemory(roomId, mem.id)}
+                              >
+                                削除
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </div>
+                <div className="card">
+                  <div style={{ fontWeight: 700 }}>記憶を追加</div>
+                  <select className="select" value={newMemKind} onChange={(e) => setNewMemKind(e.target.value as 'fact' | 'npc' | 'summary')}>
+                    <option value="fact">確定した事実</option>
+                    <option value="npc">NPCメモ</option>
+                    <option value="summary">要約</option>
+                  </select>
+                  <textarea className="textarea" value={newMemContent} onChange={(e) => setNewMemContent(e.target.value)} />
+                  <button
+                    className="btn btn-white"
+                    type="button"
+                    onClick={() => {
+                      if (!newMemContent.trim()) return;
+                      void api
+                        .addMemory(roomId, { kind: newMemKind, content: newMemContent.trim() })
+                        .then(() => setNewMemContent(''))
+                        .catch((err) => setError(err instanceof Error ? err.message : '追加失敗'));
+                    }}
+                  >
+                    追加する
+                  </button>
+                </div>
+              </>
+            )}
 
             {hostTab === 'narration' && (
               <div className="card">
@@ -776,9 +1372,15 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
               <div className="card">
                 <label className="label">
                   判定の種類
-                  <select className="select" value={reqKind} onChange={(e) => setReqKind(e.target.value as 'skill' | 'resonance')}>
+                  <select
+                    className="select"
+                    value={reqKind}
+                    onChange={(e) => setReqKind(e.target.value as 'skill' | 'resonance' | 'opposed' | 'possession')}
+                  >
                     <option value="skill">技能判定</option>
                     <option value="resonance">共鳴判定</option>
+                    <option value="opposed">対抗判定</option>
+                    <option value="possession">憑依判定</option>
                   </select>
                 </label>
                 <label className="label">
@@ -789,7 +1391,7 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                     ))}
                   </select>
                 </label>
-                {reqKind === 'skill' ? (
+                {reqKind === 'skill' || reqKind === 'opposed' ? (
                   <>
                     <label className="label">
                       技能
@@ -803,6 +1405,42 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                       分野名（対象技能のみ）
                       <input className="input" value={reqSpecialty} onChange={(e) => setReqSpecialty(e.target.value)} />
                     </label>
+                    {reqKind === 'opposed' && (
+                      <>
+                        <label className="label">
+                          相手PC（空欄ならNPC）
+                          <select className="select" value={reqOpponentPlayerId} onChange={(e) => setReqOpponentPlayerId(e.target.value)}>
+                            <option value="">（NPC相手）</option>
+                            {plWithChar.map((m) => (
+                              <option key={m.playerId} value={m.playerId}>{m.character?.name}</option>
+                            ))}
+                          </select>
+                        </label>
+                        {reqOpponentPlayerId ? (
+                          <label className="label">
+                            相手PCの技能
+                            <select className="select" value={reqOpponentSkillId} onChange={(e) => setReqOpponentSkillId(e.target.value)}>
+                              {allSkills.filter((s) => s.kind !== 'resonance').map((s) => (
+                                <option key={s.id} value={s.id}>〈{s.name}〉</option>
+                              ))}
+                            </select>
+                          </label>
+                        ) : (
+                          <label className="label">
+                            相手NPC名
+                            <input className="input" value={reqOpponentNpc} onChange={(e) => setReqOpponentNpc(e.target.value)} placeholder="例: 追跡者" />
+                          </label>
+                        )}
+                        <label className="label">
+                          守備側（同数時の勝者）
+                          <select className="select" value={reqDefender} onChange={(e) => setReqDefender(e.target.value as 'a' | 'b' | 'none')}>
+                            <option value="b">相手側（b）</option>
+                            <option value="a">対象側（a）</option>
+                            <option value="none">なし（引き分け）</option>
+                          </select>
+                        </label>
+                      </>
+                    )}
                     <div style={{ display: 'flex', gap: 8 }}>
                       <label className="label" style={{ flex: 1 }}>
                         必要成功数
@@ -821,10 +1459,12 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                         強度
                         <input className="input" type="number" min={1} max={10} value={reqStrength} onChange={(e) => setReqStrength(Number(e.target.value))} />
                       </label>
-                      <label className="label" style={{ flex: 1 }}>
-                        上昇値
-                        <input className="input" type="number" min={1} value={reqIncrease} onChange={(e) => setReqIncrease(Number(e.target.value))} />
-                      </label>
+                      {reqKind === 'resonance' && (
+                        <label className="label" style={{ flex: 1 }}>
+                          上昇値
+                          <input className="input" type="number" min={1} value={reqIncrease} onChange={(e) => setReqIncrease(Number(e.target.value))} />
+                        </label>
+                      )}
                     </div>
                     <label className="label">
                       共鳴感情
@@ -852,7 +1492,17 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                       targetPlayerId,
                       ...(reqKind === 'skill'
                         ? { skillId: reqSkillId, specialty: reqSpecialty, diceBonus: reqBonus, requiredSuccesses: reqNeed }
-                        : { strength: reqStrength, increase: reqIncrease, emotion: reqEmotion, diceBonus: reqBonus }),
+                        : reqKind === 'opposed'
+                          ? {
+                              skillId: reqSkillId,
+                              specialty: reqSpecialty,
+                              diceBonus: reqBonus,
+                              opponentPlayerId: reqOpponentPlayerId || undefined,
+                              opponentSkillId: reqOpponentSkillId,
+                              opponentNpc: reqOpponentNpc,
+                              defender: reqDefender,
+                            }
+                          : { strength: reqStrength, increase: reqKind === 'possession' ? 1 : reqIncrease, emotion: reqEmotion, diceBonus: reqBonus }),
                       reason: reqReason,
                     });
                     setReqReason('');

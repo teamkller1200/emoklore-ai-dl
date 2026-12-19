@@ -96,7 +96,7 @@ export interface SessionEvent {
 export interface PendingCheckView {
   checkId: string;
   seq: number;
-  kind: 'skill' | 'resonance';
+  kind: 'skill' | 'resonance' | 'possession' | 'opposed';
   targetPlayerId: string;
   targetPlayerName: string;
   characterId: string;
@@ -113,6 +113,11 @@ export interface PendingCheckView {
   usedBaseSkill?: boolean;
   numDice?: number;
   threshold?: number;
+  opposedGroupId?: string;
+  side?: 'a' | 'b';
+  defender?: 'a' | 'b' | 'none';
+  opponentNpc?: string;
+  relatedCheckId?: string;
 }
 
 export interface ScenarioNpc {
@@ -121,6 +126,121 @@ export interface ScenarioNpc {
   initial: string;
   note?: string;
   avatarUrl?: string;
+}
+
+export interface ScenarioMystery {
+  id: string;
+  name: string;
+  emotion: string;
+  resonanceTable: string[];
+  possessionNote?: string;
+}
+
+export interface ScenarioSummaryItem {
+  id: string;
+  title: string;
+  body: string;
+  summary: string;
+  publicHandout: string;
+  secretHandouts: Record<string, string>;
+  mysteries: ScenarioMystery[];
+  npcs: ScenarioNpc[];
+  customSkills: SkillDef[];
+  licenseNote: string;
+  ownerId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LlmSampling {
+  temperature?: number;
+  top_p?: number;
+  top_k?: number;
+  presence_penalty?: number;
+}
+
+export interface LlmPresetView {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  baseUrl: string;
+  hasApiKey: boolean;
+  apiKeyLast4: string;
+  model: string;
+  sampling: LlmSampling;
+  extraBody: Record<string, unknown>;
+  contextLength: number;
+  supportsTools: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ConnectionTestItem {
+  ok: boolean;
+  skipped?: boolean;
+  latencyMs: number;
+  detail: string;
+}
+
+export interface ConnectionTestResult {
+  ok: boolean;
+  chat: ConnectionTestItem;
+  tools: ConnectionTestItem;
+  gate: ConnectionTestItem;
+}
+
+export interface SessionAiConfig {
+  aiDlEnabled: boolean;
+  dlPresetId: string | null;
+  gatePresetId: string | null;
+  summaryPresetId: string | null;
+  draftPresetId: string | null;
+  summaryThresholdRatio: number;
+  secretLeakCheck: boolean;
+}
+
+export type AiStatusView =
+  | { busy: false }
+  | { busy: true; stage: 'gate' | 'narration' | 'summary'; message: string };
+
+export interface NarrationSegmentView {
+  speaker: string;
+  expression?: string;
+  style?: string;
+  text: string;
+}
+
+export interface PendingApprovalView {
+  eventId: string;
+  seq: number;
+  aiTurnId: string;
+  segments: NarrationSegmentView[];
+  matchedTerms: string[];
+  reason: string;
+}
+
+export interface MemoryItemView {
+  id: string;
+  sessionId: string;
+  kind: 'summary' | 'fact' | 'npc';
+  content: string;
+  meta: Record<string, unknown>;
+  updatedAt: string;
+}
+
+export interface RoundView {
+  active: boolean;
+  initiativeAbility: string;
+  plusSkillName: string | null;
+  endCondition: string;
+  order: Array<{ id: string; name: string; initiative: number; tieBreaker: number[] }>;
+}
+
+export interface RevealedHandoutView {
+  id: string;
+  title: string;
+  text: string;
+  seq: number;
 }
 
 export interface RoomSummary {
@@ -143,6 +263,19 @@ export interface RoomSnapshot {
     hostPlayerId: string;
   };
   viewer: { playerId: string; role: 'host' | 'pl' | 'spectator' };
+  aiConfig: SessionAiConfig;
+  aiStatus: AiStatusView;
+  pendingApproval: PendingApprovalView | null;
+  memory?: MemoryItemView[];
+  houseRules: string;
+  scenario?: {
+    id: string;
+    title: string;
+    summary: string;
+    body: string;
+    licenseNote: string;
+  };
+  mysteries: ScenarioMystery[];
   npcs: ScenarioNpc[];
   customSkills: SkillDef[];
   handouts: {
@@ -150,6 +283,8 @@ export interface RoomSnapshot {
     secret: string | null;
     allSecrets?: Record<string, string>;
   };
+  round: RoundView | null;
+  revealedHandouts: RevealedHandoutView[];
   members: MemberSummary[];
   events: SessionEvent[];
   pendingChecks: PendingCheckView[];
@@ -251,6 +386,44 @@ export const api = {
     if (!res.ok) throw new Error('ログの書き出しに失敗しました');
     return res.text();
   },
+  updateRoomMember: (roomId: string, payload: { characterId?: string | null; ngTopics?: string }) =>
+    request<{ state: RoomSnapshot }>(`/api/rooms/${roomId}/member`, { method: 'PUT', body: payload }),
+  updateRoomPrep: (roomId: string, payload: Record<string, unknown>) =>
+    request<{ state: RoomSnapshot }>(`/api/rooms/${roomId}/prep`, { method: 'PUT', body: payload }),
+  listLlmPresets: () => request<{ presets: LlmPresetView[] }>('/api/llm/presets'),
+  createLlmPreset: (payload: Record<string, unknown>) =>
+    request<{ preset: LlmPresetView }>('/api/llm/presets', { method: 'POST', body: payload }),
+  updateLlmPreset: (id: string, payload: Record<string, unknown>) =>
+    request<{ preset: LlmPresetView }>(`/api/llm/presets/${id}`, { method: 'PUT', body: payload }),
+  deleteLlmPreset: (id: string) =>
+    request<{ deleted: boolean }>(`/api/llm/presets/${id}`, { method: 'DELETE' }),
+  testLlmConnection: (payload: Record<string, unknown>) =>
+    request<ConnectionTestResult>('/api/llm/test', { method: 'POST', body: payload }),
+  listScenarios: () => request<{ scenarios: ScenarioSummaryItem[] }>('/api/scenarios'),
+  createScenario: (payload: Record<string, unknown>) =>
+    request<{ scenario: ScenarioSummaryItem }>('/api/scenarios', { method: 'POST', body: payload }),
+  updateScenario: (id: string, payload: Record<string, unknown>) =>
+    request<{ scenario: ScenarioSummaryItem }>(`/api/scenarios/${id}`, { method: 'PUT', body: payload }),
+  deleteScenario: (id: string) =>
+    request<{ deleted: boolean }>(`/api/scenarios/${id}`, { method: 'DELETE' }),
+  addMemory: (roomId: string, payload: { kind: 'summary' | 'fact' | 'npc'; content: string }) =>
+    request<{ entry: MemoryItemView; memory: MemoryItemView[] }>(`/api/rooms/${roomId}/memory`, {
+      method: 'POST',
+      body: payload,
+    }),
+  updateMemory: (roomId: string, memId: string, payload: { kind: 'summary' | 'fact' | 'npc'; content: string }) =>
+    request<{ entry: MemoryItemView; memory: MemoryItemView[] }>(`/api/rooms/${roomId}/memory/${memId}`, {
+      method: 'PUT',
+      body: payload,
+    }),
+  deleteMemory: (roomId: string, memId: string) =>
+    request<{ deleted: boolean; memory: MemoryItemView[] }>(`/api/rooms/${roomId}/memory/${memId}`, {
+      method: 'DELETE',
+    }),
+  summarizeMemory: (roomId: string) =>
+    request<{ summary: MemoryItemView | null; memory: MemoryItemView[] }>(`/api/rooms/${roomId}/memory/summarize`, {
+      method: 'POST',
+    }),
 };
 
 export function connectRoomSocket(

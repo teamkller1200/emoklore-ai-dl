@@ -1,0 +1,461 @@
+import {
+  DEFAULT_SKILLS,
+  calcSkillThreshold,
+  findEmotion,
+  getSkillCatalog,
+} from '../../rules/index.ts';
+import type {
+  Abilities,
+  CharacterSkill,
+  CharacterStatus,
+  CheckResult,
+  ResonanceEmotions,
+  SkillDef,
+} from '../../rules/index.ts';
+import type { SessionEventRecord } from '../events.ts';
+import type { ChatMessage } from './client.ts';
+import { stripTtsTags } from './parser.ts';
+
+export interface PromptMember {
+  playerId: string;
+  displayName: string;
+  role: 'host' | 'pl' | 'spectator';
+  ngTopics: string;
+  character: {
+    id: string;
+    name: string;
+    profile: Record<string, string>;
+    abilities: Abilities;
+    skills: CharacterSkill[];
+    emotions: ResonanceEmotions;
+    state: CharacterStatus;
+  } | null;
+}
+
+export interface PromptMystery {
+  id: string;
+  name: string;
+  emotion: string;
+  resonanceTable: string[]; // 1..6の6項目
+  possessionNote?: string;
+}
+
+export interface PromptNpc {
+  id: string;
+  name: string;
+  initial: string;
+  note?: string;
+}
+
+export interface PromptMemory {
+  kind: 'summary' | 'fact' | 'npc';
+  content: string;
+}
+
+export interface PromptContext {
+  title: string;
+  sceneTitle: string;
+  quickstart: boolean;
+  houseRules: string;
+  scenarioSummary: string;
+  scenarioBody: string;
+  publicHandout: string;
+  secretHandouts: Array<{ playerName: string; characterName: string | null; text: string }>;
+  mysteries: PromptMystery[];
+  npcs: PromptNpc[];
+  customSkills: SkillDef[];
+  members: PromptMember[];
+  memories: PromptMemory[];
+  events: SessionEventRecord[];
+  contextLength: number;
+  extraDirective?: string;
+  softenStop?: boolean;
+  regenerateReminder?: string;
+  secretReplyTo?: { playerId: string; playerName: string; characterName: string | null };
+  ruleQuestion?: { playerName: string; characterName: string | null; text: string; ruleContext: string };
+}
+
+export function estimateTokens(text: string): number {
+  let ascii = 0;
+  let nonAscii = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) < 128) ascii++;
+    else nonAscii++;
+  }
+  return Math.ceil(ascii / 4 + nonAscii / 1.5);
+}
+
+function formatEmotion(name: string): string {
+  if (!name) return '未設定';
+  const def = findEmotion(name);
+  return def ? `${def.name}（${def.category}）` : name;
+}
+
+export function buildPcSummaryBlock(
+  members: readonly PromptMember[],
+  customSkills: readonly SkillDef[],
+  includeNgTopics: boolean,
+): string {
+  const catalog = getSkillCatalog(customSkills);
+  const lines: string[] = ['## 共鳴者（PC）'];
+
+  const pcs = members.filter((m) => m.character !== null);
+  if (pcs.length === 0) {
+    lines.push('（現在キャラクターが割り当てられたPCはいません）');
+    return lines.join('\n');
+  }
+
+  for (const m of pcs) {
+    const c = m.character!;
+    const st = c.state;
+    const profBits = [
+      c.profile.age ? `${c.profile.age}歳` : '',
+      c.profile.occupation ?? '',
+      c.profile.personality ?? '',
+      c.profile.history ?? '',
+    ].filter(Boolean);
+
+    const ownedText = c.skills
+      .map((s) => {
+        const def = catalog.find((d) => d.id === s.skillId);
+        if (!def) return null;
+        if (def.kind === 'resonance') return `∞共鳴Lv${s.level}`;
+        const label = s.specialty ? `${def.name}：${s.specialty}` : def.name;
+        const th = calcSkillThreshold(def, c.abilities, s.level, s.chosenAbility);
+        return `${label}Lv${s.level}(${th})`;
+      })
+      .filter(Boolean)
+      .join(' ');
+
+    const baseText = DEFAULT_SKILLS.filter((d) => d.kind === 'base')
+      .map((def) => `${def.name}(${calcSkillThreshold(def, c.abilities, 1)})`)
+      .join(' ');
+
+    const abilityText = (['身体', '器用', '精神', '五感', '知力', '魅力', '社会', '運勢'] as const)
+      .map((k) => `${k}${c.abilities[k]}`)
+      .join(' ');
+
+    lines.push(`### ${c.name}（PL: ${m.displayName}）`);
+    if (profBits.length > 0) lines.push(`- 設定: ${profBits.join(' / ')}`);
+    lines.push(`- 能力値: ${abilityText}`);
+    lines.push(
+      `- 状態: HP ${st.hp}/${st.maxHp} MP ${st.mp}/${st.maxMp} 共鳴Lv${st.resonanceLevel}${st.conditions.length > 0 ? ` 状態[${st.conditions.join(',')}]` : ''}`,
+    );
+    lines.push(`- 取得技能（判定値）: ${ownedText || 'なし'}`);
+    lines.push(`- ベース技能（Lv1判定値）: ${baseText}`);
+    lines.push(
+      `- 共鳴感情: 表［${formatEmotion(c.emotions.surface)}］ 裏［${formatEmotion(c.emotions.back)}］ ルーツ［${formatEmotion(c.emotions.roots)}］`,
+    );
+    if (includeNgTopics && m.ngTopics.trim()) {
+      lines.push(`- 扱ってほしくない感情・題材: ${m.ngTopics.trim()}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function formatMysteries(mysteries: readonly PromptMystery[]): string {
+  if (mysteries.length === 0) return '';
+  const lines = ['## 登場する《怪異》'];
+  for (const m of mysteries) {
+    lines.push(`- ${m.name}: 共鳴感情［${formatEmotion(m.emotion)}］`);
+    if (m.possessionNote) lines.push(`  - 憑依時の扱い: ${m.possessionNote}`);
+    if (m.resonanceTable.length > 0) {
+      lines.push(
+        `  - 共鳴表: ${m.resonanceTable.map((t, i) => `${i + 1}:${t}`).join(' / ')}`,
+      );
+    }
+  }
+  return lines.join('\n');
+}
+
+function formatNpcs(npcs: readonly PromptNpc[]): string {
+  if (npcs.length === 0) return '';
+  return [
+    '## NPC一覧（speaker に "npc:名前" で発言させる対象）',
+    ...npcs.map((n) => `- ${n.name}${n.note ? `: ${n.note}` : ''}`),
+  ].join('\n');
+}
+
+function formatScenarioBodyExcerpt(body: string, sceneTitle: string, recentText: string, maxChars: number): string {
+  const trimmed = body.trim();
+  if (!trimmed) return '';
+  if (trimmed.length <= maxChars) return trimmed;
+  const paragraphs = trimmed.split(/\n{2,}/).filter((p) => p.trim());
+  const terms = [...new Set(`${sceneTitle} ${recentText}`.match(/[一-龠々ァ-ヴー]{2,8}/g) ?? [])];
+  const scored = paragraphs.map((p, idx) => {
+    let score = idx === 0 ? 10 : 0;
+    for (const t of terms) {
+      if (p.includes(t)) score += 3;
+    }
+    return { idx, p, score };
+  });
+  scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+  const picked: Array<{ idx: number; p: string }> = [];
+  let len = 0;
+  for (const item of scored) {
+    if (len + item.p.length > maxChars && picked.length > 0) continue;
+    picked.push({ idx: item.idx, p: item.p });
+    len += item.p.length;
+  }
+  picked.sort((a, b) => a.idx - b.idx);
+  return picked.map((x) => x.p).join('\n\n');
+}
+
+export function formatEventForPrompt(ev: SessionEventRecord): string | null {
+  const p = ev.payload;
+  if (ev.type === 'dl_narration') {
+    const segs = Array.isArray(p.segments)
+      ? (p.segments as Array<{ speaker: string; text: string }>)
+      : [];
+    const text = segs
+      .map((s) =>
+        s.speaker === 'narration'
+          ? stripTtsTags(s.text)
+          : `${s.speaker.replace(/^npc:/, '')}「${stripTtsTags(s.text)}」`,
+      )
+      .join(' ');
+    return text ? `【DL】${text}` : null;
+  }
+  if (ev.type === 'chat') {
+    const who = String(p.characterName ?? p.playerName ?? 'PL');
+    const text = String(p.text ?? '');
+    if (p.kind === 'secret_to_dl') return `【${who}→DL秘密】${text}`;
+    if (p.kind === 'rule_question') return `【${who}・ルール質問】${text}`;
+    if (p.kind === 'action') return `【${who}・行動宣言】${text}`;
+    return `【${who}】${text}`;
+  }
+  if (ev.type === 'dl_secret') {
+    return `【DL→${String(p.targetPlayerName ?? '')}秘密】${String(p.text ?? '')}`;
+  }
+  if (ev.type === 'check_rolled') {
+    const r = p.result as CheckResult | undefined;
+    const who = String(p.characterName ?? '');
+    if (p.kind === 'resonance') {
+      const h = p.howling ? ` ハウリング(1D6=${String(p.howlingRoll ?? '')}${p.howlingText ? `:${String(p.howlingText)}` : ''})` : '';
+      return `【判定結果】${who} 共鳴判定［${String(p.emotion ?? '')}］ 出目:[${(r?.dice ?? []).join(',')}] 判定値:${r?.threshold ?? 0} 成功数:${r?.successes ?? 0}（${r?.outcomeLabel ?? ''}） 共鳴Lv${String(p.previousResonanceLevel ?? '')}→${String(p.newResonanceLevel ?? '')}${h}${p.deviated ? ' 【逸脱】' : ''}`;
+    }
+    if (p.kind === 'possession') {
+      return `【判定結果】${who} 憑依判定［${String(p.emotion ?? '')}］ 出目:[${(r?.dice ?? []).join(',')}] 成功数:${r?.successes ?? 0} 共鳴Lv${String(p.previousResonanceLevel ?? '')}→${String(p.newResonanceLevel ?? '')}${p.needsResistanceCheck ? '（自我抵抗判定が必要）' : ''}${p.voluntarySurrender ? '（明け渡し選択）' : ''}`;
+    }
+    if (p.kind === 'opposed') {
+      return `【対抗判定結果】${who} 〈${String(p.skillName ?? '')}〉 成功数:${r?.successes ?? 0}（${r?.outcomeLabel ?? ''}） 勝敗:${String(p.opposedOutcome ?? '')}`;
+    }
+    return `【判定結果】${who} 〈${String(p.skillName ?? '')}〉 出目:[${(r?.dice ?? []).join(',')}] 判定値:${r?.threshold ?? 0} 成功数:${r?.successes ?? 0}（${r?.outcomeLabel ?? ''}）`;
+  }
+  if (ev.type === 'stat_adjusted') {
+    return `【数値修正】${String(p.characterName ?? '')}: ${JSON.stringify(p.changes ?? {})} ${String(p.reason ?? '')}`;
+  }
+  if (ev.type === 'handout_revealed') {
+    return `【情報公開】${String(p.title ?? p.id ?? '')}: ${String(p.text ?? '')}`;
+  }
+  if (ev.type === 'dl_instruction') {
+    return null; // 最新指示として末尾に別枠で渡す
+  }
+  if (ev.type === 'stop_signal') {
+    return '【配慮】ストップが押されました（表現を和らげて進行）';
+  }
+  if (ev.type === 'round_started') {
+    return `【ラウンド開始】能力値:${String(p.initiativeAbility ?? '')} 終了条件:${String(p.endCondition ?? '')}`;
+  }
+  if (ev.type === 'round_ended') {
+    return '【ラウンド終了】';
+  }
+  return null;
+}
+
+export function buildGateMessages(ctx: PromptContext): ChatMessage[] {
+  const pcNames = ctx.members.map((m) => m.character?.name).filter((n): n is string => Boolean(n));
+  const npcNames = ctx.npcs.map((n) => n.name);
+  // gate には秘匿ハンドアウトや秘密メッセージを渡さない（spec.md 6.6節）
+  const publicEvents = ctx.events.filter(
+    (ev) => ev.visibleTo === null && ev.type !== 'dl_secret' && ev.type !== 'dl_instruction',
+  );
+  const recentLogs = publicEvents
+    .slice(-18)
+    .map(formatEventForPrompt)
+    .filter((l): l is string => Boolean(l));
+
+  const scenarioExcerpt = formatScenarioBodyExcerpt(
+    ctx.scenarioBody,
+    ctx.sceneTitle,
+    recentLogs.slice(-4).join('\n'),
+    3000,
+  );
+
+  const system = `あなたは『エモクロアTRPG』の判定係です。描写は書きません。
+会話の最後のPLの発言について、判定が要るかを決め、次のいずれかのJSONオブジェクトだけを出力します。前後に説明やコードフェンスを付けません。
+
+{"check":"none"}
+{"check":"skill","character":"PC名","skills":["技能名","代わりのベース技能"],"dice_bonus":0,"required_successes":1}
+{"check":"opposed","a":{"name":"PCまたはNPC名","skill":"技能名"},"b":{"name":"PCまたはNPC名","skill":"技能名"},"defender":"b"}
+{"check":"resonance","targets":["PC名"],"strength":5,"increase":1,"emotion":"感情名"}
+{"check":"possession","target":"PC名","strength":5,"emotion":"感情名"}
+
+決め方:
+1. PLの行動でシナリオの場面に入り、その場面に共鳴判定が指定されていれば resonance。値はシナリオの指定どおり、targets はその場にいる共鳴者全員
+2. 怪異が憑依を試みる場面が指定されていれば possession
+3. 攻撃と回避、説得と看破、逃げと追跡など、人物同士の勝敗を争う場合は opposed（defender は守備側 "a" / "b" / なし "none"）
+4. シナリオで判定が指定されている行動、または結果が不確かな行動（探す、調べる、聞き耳を立てる、説得する、隠れる、追いかけるなど）は skill。技能はPCが持つものか同じ系統のベース技能を選ぶ
+5. 簡単な行動、見回せば誰でも分かること、会話や質問だけの発言は none
+
+注意:
+- 使えるPC名: ${pcNames.join('、') || 'なし'}
+- NPC名: ${npcNames.join('、') || 'なし'}
+- emotion には感情名（例: 孤独）を入れる
+- ${ctx.quickstart ? 'クイックスタート有効のため、skills はベース技能を優先する' : '通常ルール'}
+
+${buildPcSummaryBlock(ctx.members, ctx.customSkills, false)}
+
+## シナリオ概要と現在の場面
+タイトル: ${ctx.title}
+現在の場面: ${ctx.sceneTitle}
+概要: ${ctx.scenarioSummary || '（なし）'}
+${formatMysteries(ctx.mysteries)}
+${scenarioExcerpt ? `\n## シナリオ本文（判定条件の参照用）\n${scenarioExcerpt}` : ''}`;
+
+  return [
+    { role: 'system', content: system },
+    {
+      role: 'user',
+      content: `${recentLogs.join('\n') || '（まだ発言がありません）'}\n\n最後のPLの発言について、判定のJSONオブジェクトだけを出力してください。`,
+    },
+  ];
+}
+
+export function buildNarrationMessages(ctx: PromptContext): ChatMessage[] {
+  const pcNames = ctx.members.map((m) => m.character?.name).filter((n): n is string => Boolean(n));
+
+  // 優先度1〜5: 削らない固定部分（spec.md 6.1節）
+  const roleBlock = `あなたは『エモクロアTRPG』のディーラー（DL）です。日本語だけでセッションを進行し、情景やNPCを描写します。
+
+# 共鳴者（PC）を動かさない
+- PCは ${pcNames.map((n) => `「${n}」`).join('、') || '参加者のキャラクター'}。PCのセリフ、心の声、表情、沈黙、反応、行動の続きは書かない。PCを動かすのはPLだけ
+- speaker にPCの名前を使わない。PCは npc ではない
+- PCに質問や呼びかけが向いたら、答えを作らず、そのPCのPLに委ねる
+
+# 出力形式（厳守）
+次のJSONオブジェクトだけを出力する。前後に説明やコードフェンスを付けない。
+{"segments":[{"speaker":"narration","text":"地の文"},{"speaker":"npc:NPC名","expression":"通常|喜|怒|哀|驚","style":"話し方","text":"セリフ"}]}
+- speaker は "narration" か "npc:NPC名"
+- その場にNPCがいなければ narration の1要素以上で返す
+- 日本語だけで書く。英単語や中国語を混ぜない
+- text にはIrodori-TTSのタグ（<whisper>…</whisper>、[笑い] など）を使ってよい`;
+
+  const rulesBlock = `## ルールの要点
+- 判定の要否とダイスはサーバーが処理するため、自分でダイスを振らず、判定値も計算しない
+- 直前の【判定結果】がある場合は、その結果に沿った描写だけを行う
+- ファンブルやダメージ、MP消費、状態付与、秘密送信、情報公開、記憶すべき事実はツールで反映する
+- ${ctx.quickstart ? 'クイックスタート有効（ベース技能と〈∞共鳴〉のみで進行）' : '通常ルール'}${ctx.houseRules ? `\n- ハウスルール: ${ctx.houseRules}` : ''}`;
+
+  const pcBlock = buildPcSummaryBlock(ctx.members, ctx.customSkills, true);
+
+  const secretSection =
+    ctx.secretHandouts.length > 0
+      ? [
+          '## 秘匿情報区画（重要）',
+          '以下は該当するPLだけに send_secret で伝える情報です。PL本人が明かすまで全体向けの描写には絶対に出さず、ほのめかしもしないでください。',
+          ...ctx.secretHandouts.map(
+            (s) => `- ${s.characterName ?? s.playerName}（PL: ${s.playerName}）にだけ send_secret で伝える: ${s.text}`,
+          ),
+        ].join('\n')
+      : '';
+
+  const recentRaw = ctx.events
+    .map(formatEventForPrompt)
+    .filter((l): l is string => Boolean(l));
+
+  const scenarioExcerpt = formatScenarioBodyExcerpt(
+    ctx.scenarioBody,
+    ctx.sceneTitle,
+    recentRaw.slice(-6).join('\n'),
+    3600,
+  );
+
+  const scenarioBlock = [
+    '## シナリオと現在の場面',
+    `タイトル: ${ctx.title}`,
+    `現在の場面: ${ctx.sceneTitle}`,
+    ctx.scenarioSummary ? `概要: ${ctx.scenarioSummary}` : '',
+    ctx.publicHandout ? `公開ハンドアウト: ${ctx.publicHandout}` : '',
+    formatMysteries(ctx.mysteries),
+    formatNpcs(ctx.npcs),
+    scenarioExcerpt ? `### シナリオ本文\n${scenarioExcerpt}` : '',
+    secretSection,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const summaryMems = ctx.memories.filter((m) => m.kind === 'summary');
+  const factMems = ctx.memories.filter((m) => m.kind === 'fact');
+  const npcMems = ctx.memories.filter((m) => m.kind === 'npc');
+  const memoryBlock =
+    ctx.memories.length > 0
+      ? [
+          '## 記憶',
+          summaryMems.length > 0 ? `### これまでの要約\n${summaryMems.map((m) => m.content).join('\n')}` : '',
+          factMems.length > 0 ? `### 確定した事実\n${factMems.map((m) => `- ${m.content}`).join('\n')}` : '',
+          npcMems.length > 0 ? `### NPCメモ\n${npcMems.map((m) => `- ${m.content}`).join('\n')}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : '';
+
+  const systemContent = [roleBlock, rulesBlock, pcBlock, scenarioBlock, memoryBlock]
+    .filter(Boolean)
+    .join('\n\n');
+
+  // 優先度6: コンテキストの残りに収まる直近ログだけを入れる
+  const budgetTokens = Math.max(1200, Math.floor(ctx.contextLength * 0.65) - estimateTokens(systemContent));
+  const selectedLogs: string[] = [];
+  let usedTokens = 0;
+  for (let i = recentRaw.length - 1; i >= 0; i--) {
+    const line = recentRaw[i]!;
+    const cost = estimateTokens(line) + 2;
+    if (selectedLogs.length > 0 && usedTokens + cost > budgetTokens) break;
+    selectedLogs.unshift(line);
+    usedTokens += cost;
+  }
+
+  const directives: string[] = [];
+  const latestInstructions = ctx.events
+    .filter((ev) => ev.type === 'dl_instruction')
+    .slice(-3)
+    .map((ev) => String(ev.payload.text ?? '').trim())
+    .filter(Boolean);
+  if (latestInstructions.length > 0) {
+    directives.push(`【ホストからの非公開指示】${latestInstructions.join(' / ')}`);
+  }
+  if (ctx.extraDirective?.trim()) {
+    directives.push(`【ホストからの追加指示】${ctx.extraDirective.trim()}`);
+  }
+  if (ctx.softenStop) {
+    directives.push(
+      '【重要・配慮】直前の展開に対してストップが押されました。押した人の名前には触れず、直前の表現や展開を和らげて穏やかに言い直してください。',
+    );
+  }
+  if (ctx.regenerateReminder?.trim()) {
+    directives.push(`【修正指示】${ctx.regenerateReminder.trim()}`);
+  }
+  if (ctx.secretReplyTo) {
+    const who = ctx.secretReplyTo.characterName ?? ctx.secretReplyTo.playerName;
+    directives.push(
+      `【秘密メッセージへの個別返信】直前の発言は ${who}（PL: ${ctx.secretReplyTo.playerName}）からの秘密メッセージです。秘密の内容を他のPLへ漏らさず、このPL本人だけに向けた簡潔な返答をJSONで返してください。`,
+    );
+  }
+  if (ctx.ruleQuestion) {
+    directives.push(
+      `【ルール質問への回答】直前の発言はルールについての質問（「${ctx.ruleQuestion.text}」）です。物語の進行やPCの行動は進めず、以下のルール数値データに基づいて簡潔・正確に日本語で回答してください（speaker は "narration" の1要素で返す）。\n${ctx.ruleQuestion.ruleContext}`,
+    );
+  }
+
+  const userContent = [
+    selectedLogs.length > 0 ? `## 直近のログ\n${selectedLogs.join('\n')}` : '## 導入\nセッションを開始する最初の描写を書いてください。',
+    ...directives,
+    '上記の流れに続けて、次のDLの発言を6.2節のJSONオブジェクトだけで出力してください。',
+  ].join('\n\n');
+
+  return [
+    { role: 'system', content: systemContent },
+    { role: 'user', content: userContent },
+  ];
+}

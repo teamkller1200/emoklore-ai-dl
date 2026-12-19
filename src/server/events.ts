@@ -15,13 +15,14 @@ export type MemberRole = 'host' | 'pl' | 'spectator';
 export interface NarrationSegment {
   speaker: string;
   expression?: string;
+  style?: string;
   text: string;
 }
 
 export interface PendingCheck {
   checkId: string;
   seq: number;
-  kind: 'skill' | 'resonance';
+  kind: 'skill' | 'resonance' | 'possession' | 'opposed';
   targetPlayerId: string;
   targetPlayerName: string;
   characterId: string;
@@ -38,6 +39,35 @@ export interface PendingCheck {
   usedBaseSkill?: boolean;
   numDice?: number;
   threshold?: number;
+  opposedGroupId?: string;
+  side?: 'a' | 'b';
+  defender?: 'a' | 'b' | 'none';
+  opponentNpc?: string;
+  relatedCheckId?: string;
+}
+
+export interface PendingApproval {
+  eventId: string;
+  seq: number;
+  aiTurnId: string;
+  segments: NarrationSegment[];
+  matchedTerms: string[];
+  reason: string;
+}
+
+export interface RoundView {
+  active: boolean;
+  initiativeAbility: string;
+  plusSkillName: string | null;
+  endCondition: string;
+  order: Array<{ id: string; name: string; initiative: number; tieBreaker: number[] }>;
+}
+
+export interface RevealedHandoutView {
+  id: string;
+  title: string;
+  text: string;
+  seq: number;
 }
 
 export interface SessionEventRecord {
@@ -53,6 +83,9 @@ export interface SessionEventRecord {
 export interface RebuiltSessionState {
   charStates: Record<string, CharacterStatus>;
   pendingChecks: PendingCheck[];
+  pendingApproval: PendingApproval | null;
+  round: RoundView | null;
+  revealedHandouts: RevealedHandoutView[];
   declarations: string[];
   sceneTitle: string;
   activeSpeaker: string | null;
@@ -126,6 +159,58 @@ export function filterEventsForViewer(
   return events.filter((ev) => ev.visibleTo === null || ev.visibleTo === viewerPlayerId);
 }
 
+// 元の dl_narration を書き換えずに編集を適用することで、巻き戻し時に編集前へ戻せる
+export function applyNarrationEdits(
+  events: readonly SessionEventRecord[],
+): SessionEventRecord[] {
+  const edits = new Map<string, NarrationSegment[]>();
+  for (const ev of events) {
+    if (ev.type === 'dl_narration_edited' && typeof ev.payload.targetEventId === 'string') {
+      const segs = Array.isArray(ev.payload.segments)
+        ? (ev.payload.segments as NarrationSegment[])
+        : null;
+      if (segs && segs.length > 0) edits.set(ev.payload.targetEventId, segs);
+    }
+  }
+  return events
+    .filter((ev) => ev.type !== 'dl_narration_edited' && ev.type !== 'dl_narration_pending_resolved')
+    .map((ev) => {
+      if (ev.type === 'dl_narration' && edits.has(ev.id)) {
+        return {
+          ...ev,
+          payload: { ...ev.payload, segments: edits.get(ev.id)!, edited: true },
+        };
+      }
+      return ev;
+    });
+}
+
+export function invalidateEventsByAiTurn(
+  db: DatabaseSync,
+  sessionId: string,
+  aiTurnId: string,
+): number {
+  const rows = db
+    .prepare(
+      'SELECT id, payload_json FROM events WHERE session_id = ? AND invalidated = 0',
+    )
+    .all(sessionId) as unknown as Array<{ id: string; payload_json: string }>;
+  let count = 0;
+  const stmt = db.prepare('UPDATE events SET invalidated = 1 WHERE id = ?');
+  for (const row of rows) {
+    try {
+      const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+      if (payload.aiTurnId === aiTurnId) {
+        stmt.run(row.id);
+        count++;
+      }
+    } catch {
+      // 不正なJSONは無視する
+    }
+  }
+  return count;
+}
+
 export function rebuildSessionState(db: DatabaseSync, sessionId: string): RebuiltSessionState {
   const sessionRow = db
     .prepare('SELECT scene_title FROM sessions WHERE id = ?')
@@ -156,6 +241,9 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
   const events = getActiveEvents(db, sessionId);
   const pendingMap = new Map<string, PendingCheck>();
   const declaredSet = new Set<string>();
+  const revealedHandouts: RevealedHandoutView[] = [];
+  let pendingApproval: PendingApproval | null = null;
+  let round: RoundView | null = null;
   let sceneTitle = sessionRow.scene_title;
   let activeSpeaker: string | null = null;
   let stopped = false;
@@ -169,6 +257,8 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
       if (p.kind === 'action' && typeof p.playerId === 'string') {
         declaredSet.add(p.playerId);
       }
+    } else if (ev.type === 'dl_narration' && p.isRuleAnswer === true) {
+      // \u30eb\u30fc\u30eb\u8cea\u554f\u3078\u306e\u56de\u7b54\u306f\u9032\u884c\u4e2d\u306e\u884c\u52d5\u5ba3\u8a00\u3084\u767a\u8a71\u8005\u3092\u5909\u3048\u306a\u3044
     } else if (ev.type === 'dl_narration') {
       declaredSet.clear();
       stopped = false;
@@ -194,10 +284,42 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
       });
     } else if (ev.type === 'check_cancelled' && typeof p.checkId === 'string') {
       pendingMap.delete(p.checkId);
+    } else if (ev.type === 'dl_narration_pending') {
+      pendingApproval = {
+        eventId: ev.id,
+        seq: ev.seq,
+        aiTurnId: String(p.aiTurnId ?? ''),
+        segments: Array.isArray(p.segments) ? (p.segments as NarrationSegment[]) : [],
+        matchedTerms: Array.isArray(p.matchedTerms) ? (p.matchedTerms as string[]) : [],
+        reason: String(p.reason ?? ''),
+      };
+    } else if (ev.type === 'dl_narration_pending_resolved') {
+      if (pendingApproval && pendingApproval.eventId === p.targetEventId) {
+        pendingApproval = null;
+      }
+    } else if (ev.type === 'round_started') {
+      round = {
+        active: true,
+        initiativeAbility: String(p.initiativeAbility ?? ''),
+        plusSkillName: typeof p.plusSkillName === 'string' ? p.plusSkillName : null,
+        endCondition: String(p.endCondition ?? ''),
+        order: Array.isArray(p.order)
+          ? (p.order as RoundView['order'])
+          : [],
+      };
+    } else if (ev.type === 'round_ended') {
+      round = null;
+    } else if (ev.type === 'handout_revealed') {
+      revealedHandouts.push({
+        id: String(p.id ?? ev.id),
+        title: String(p.title ?? ''),
+        text: String(p.text ?? ''),
+        seq: ev.seq,
+      });
     } else if (ev.type === 'check_rolled' && typeof p.checkId === 'string') {
       pendingMap.delete(p.checkId);
       if (
-        p.kind === 'resonance' &&
+        (p.kind === 'resonance' || p.kind === 'possession') &&
         typeof p.characterId === 'string' &&
         typeof p.newResonanceLevel === 'number'
       ) {
@@ -206,12 +328,43 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
           const nextRes = p.newResonanceLevel;
           const conditions: Condition[] = cur.conditions.filter((c) => c !== '逸脱');
           if (nextRes >= 10) conditions.push('逸脱');
+          if (p.kind === 'possession' && p.voluntarySurrender && !conditions.includes('憑依')) {
+            conditions.push('憑依');
+          }
           charStates[p.characterId] = {
             ...cur,
             resonanceLevel: nextRes,
             conditions,
           };
         }
+      }
+      // 憑依抵抗判定（自我）に失敗したら【憑依】を付与する
+      if (
+        p.kind === 'skill' &&
+        p.isPossessionResistance &&
+        typeof p.characterId === 'string' &&
+        p.result &&
+        typeof p.result === 'object' &&
+        !(p.result as CheckResult).passed
+      ) {
+        const cur = charStates[p.characterId];
+        if (cur && !cur.conditions.includes('憑依')) {
+          charStates[p.characterId] = {
+            ...cur,
+            conditions: [...cur.conditions, '憑依'],
+          };
+        }
+      }
+    } else if (ev.type === 'possession_surrender' && typeof p.characterId === 'string') {
+      const cur = charStates[p.characterId];
+      if (cur && !cur.conditions.includes('憑依')) {
+        charStates[p.characterId] = {
+          ...cur,
+          conditions: [...cur.conditions, '憑依'],
+        };
+      }
+      if (typeof p.cancelCheckId === 'string') {
+        pendingMap.delete(p.cancelCheckId);
       }
     } else if (ev.type === 'stat_adjusted' && typeof p.characterId === 'string') {
       const cur = charStates[p.characterId];
@@ -274,6 +427,9 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
   return {
     charStates,
     pendingChecks: [...pendingMap.values()],
+    pendingApproval,
+    round,
+    revealedHandouts,
     declarations: [...declaredSet],
     sceneTitle,
     activeSpeaker,
@@ -303,7 +459,7 @@ export function rewindSession(
 
 export type CheckRolledPayload = {
   checkId: string;
-  kind: 'skill' | 'resonance';
+  kind: 'skill' | 'resonance' | 'possession' | 'opposed';
   characterId: string;
   characterName: string;
   rolledByPlayerId: string;
@@ -317,5 +473,12 @@ export type CheckRolledPayload = {
   previousResonanceLevel?: number;
   newResonanceLevel?: number;
   howling?: boolean;
+  howlingRoll?: number;
+  howlingText?: string;
   deviated?: boolean;
+  needsResistanceCheck?: boolean;
+  voluntarySurrender?: boolean;
+  isPossessionResistance?: boolean;
+  opposedGroupId?: string;
+  opposedOutcome?: string;
 };

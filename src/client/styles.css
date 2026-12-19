@@ -225,13 +225,16 @@ textarea:focus-visible {
 
 /* セッション画面 */
 .session-shell {
-  min-height: 100vh;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   background: var(--bg);
 }
 
 .session-header {
+  flex: none;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -250,18 +253,22 @@ textarea:focus-visible {
 .session-body {
   flex: 1;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   min-height: 0;
+  overflow: hidden;
 }
 
 .session-main {
-  flex: 999 1 640px;
+  flex: 1 1 0;
   min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 
 .speaker-strip {
+  flex: none;
   display: flex;
   gap: 14px;
   padding: 14px 24px;
@@ -306,13 +313,18 @@ textarea:focus-visible {
 }
 
 .main-log {
-  flex: 1;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
   padding: 20px 24px;
   display: flex;
   flex-direction: column;
   gap: 18px;
-  max-width: 860px;
   width: 100%;
+}
+
+.main-log > * {
+  max-width: 860px;
 }
 
 .narration-text {
@@ -433,7 +445,66 @@ textarea:focus-visible {
   font-size: 14px;
 }
 
+.ai-status-banner {
+  flex: none;
+  margin: 0 24px 12px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: #1f1b2b;
+  border: 1px solid var(--lilac);
+  color: var(--msg-secret);
+  font-size: 14px;
+}
+
+.round-banner {
+  flex: none;
+  margin: 8px 24px 0;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--surface-card);
+  border: 1px solid var(--gold);
+  font-size: 13px;
+  color: var(--text-sub);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+.approval-panel {
+  flex: none;
+  margin: 0 24px 16px;
+  padding: 18px;
+  border-radius: 14px;
+  background: #221626;
+  border: 2px solid var(--lilac);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.host-notice-card {
+  align-self: flex-start;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #2b2314;
+  border: 1px solid var(--gold);
+  color: #f3ce84;
+  font-size: 13px;
+}
+
+.handout-card {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--surface-card);
+  border: 1px solid var(--sky);
+  color: var(--text-sub);
+  font-size: 14px;
+  white-space: pre-wrap;
+}
+
 .check-panel {
+  flex: none;
   margin: 0 24px 16px;
   padding: 20px;
   border-radius: 14px;
@@ -485,6 +556,7 @@ textarea:focus-visible {
 }
 
 .composer {
+  flex: none;
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
@@ -524,14 +596,44 @@ textarea:focus-visible {
 }
 
 .session-aside {
-  flex: 1 1 320px;
+  flex: 0 0 360px;
+  width: 360px;
   max-width: 420px;
+  min-height: 0;
+  overflow-y: auto;
   border-left: 1px solid var(--border);
   padding: 20px;
   display: flex;
   flex-direction: column;
   gap: 20px;
   background: var(--surface-side);
+}
+
+@media (max-width: 960px) {
+  .session-shell {
+    height: auto;
+    min-height: 100vh;
+    overflow: visible;
+  }
+  .session-body {
+    flex-wrap: wrap;
+    overflow: visible;
+  }
+  .session-main {
+    flex: 1 1 100%;
+    overflow: visible;
+  }
+  .main-log {
+    overflow-y: visible;
+  }
+  .session-aside {
+    flex: 1 1 100%;
+    width: 100%;
+    max-width: none;
+    border-left: 0;
+    border-top: 1px solid var(--border);
+    overflow-y: visible;
+  }
 }
 
 .self-avatar {

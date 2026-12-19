@@ -2,6 +2,17 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+function ensureColumn(
+  db: DatabaseSync,
+  table: string,
+  column: string,
+  ddl: string,
+): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as unknown as Array<{ name: string }>;
+  if (cols.some((c) => c.name === column)) return;
+  db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+}
+
 export function openDatabase(dbPath: string): DatabaseSync {
   if (dbPath !== ':memory:') {
     mkdirSync(dirname(dbPath), { recursive: true });
@@ -10,6 +21,27 @@ export function openDatabase(dbPath: string): DatabaseSync {
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
+
+    CREATE TABLE IF NOT EXISTS app_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS llm_presets (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      is_default INTEGER NOT NULL DEFAULT 0,
+      base_url TEXT NOT NULL,
+      api_key_enc TEXT NOT NULL DEFAULT '',
+      api_key_last4 TEXT NOT NULL DEFAULT '',
+      model TEXT NOT NULL,
+      sampling_json TEXT NOT NULL DEFAULT '{}',
+      extra_body_json TEXT NOT NULL DEFAULT '{}',
+      context_length INTEGER NOT NULL DEFAULT 32768,
+      supports_tools INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
 
     CREATE TABLE IF NOT EXISTS players (
       id TEXT PRIMARY KEY,
@@ -116,5 +148,11 @@ export function openDatabase(dbPath: string): DatabaseSync {
       created_at TEXT NOT NULL
     );
   `);
+
+  ensureColumn(db, 'sessions', 'ai_config_json', "TEXT NOT NULL DEFAULT '{}'");
+  ensureColumn(db, 'scenarios', 'owner_id', 'TEXT');
+  ensureColumn(db, 'scenarios', 'updated_at', 'TEXT');
+  ensureColumn(db, 'memory', 'meta_json', "TEXT NOT NULL DEFAULT '{}'");
+
   return db;
 }

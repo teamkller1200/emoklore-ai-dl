@@ -13,9 +13,12 @@ import {
   cryptoRng,
   getSkillCatalog,
   matchEmotion,
+  performOpposedCheck,
+  performPossessionCheck,
   performResonanceCheck,
   performSkillCheck,
   resolveSkillForCheck,
+  rollHowlingTable,
   validateCharacterCreation,
 } from '../rules/index.ts';
 import type {
@@ -26,6 +29,20 @@ import type {
   ResonanceEmotions,
   SkillDef,
 } from '../rules/index.ts';
+import { testLlmConnection } from './ai/client.ts';
+import { AiDlEngine } from './ai/engine.ts';
+import { deleteMemory, listMemories, summarizeMemory, upsertMemory, type MemoryKind } from './ai/memory.ts';
+import {
+  buildRuntimeConfigFromInput,
+  createLlmPreset,
+  deleteLlmPreset,
+  ensureDefaultPreset,
+  listLlmPresets,
+  normalizeSessionAiConfig,
+  parseSessionAiConfig,
+  resolvePresetForPurpose,
+  updateLlmPreset,
+} from './ai/presets.ts';
 import {
   generateId,
   generateToken,
@@ -37,8 +54,10 @@ import { MAX_AVATAR_BYTES, saveAvatarImage } from './avatars.ts';
 import { openDatabase } from './db.ts';
 import {
   appendEvent,
+  applyNarrationEdits,
   filterEventsForViewer,
   getActiveEvents,
+  invalidateEventsByAiTurn,
   rebuildSessionState,
   rewindSession,
   type CheckRolledPayload,
@@ -80,7 +99,31 @@ interface SessionRow {
   state: 'prep' | 'rules' | 'playing' | 'ended';
   house_rules_json: string;
   quickstart: number;
+  ai_config_json: string;
   created_at: string;
+}
+
+interface ScenarioRow {
+  id: string;
+  title: string;
+  body: string;
+  summary: string;
+  handouts_json: string;
+  mysteries_json: string;
+  npcs_json: string;
+  custom_skills_json: string;
+  license_note: string;
+  owner_id: string | null;
+  created_at: string;
+  updated_at: string | null;
+}
+
+interface ScenarioMystery {
+  id: string;
+  name: string;
+  emotion: string;
+  resonanceTable: string[];
+  possessionNote?: string;
 }
 
 interface SessionMemberRow {
@@ -216,10 +259,31 @@ function safeServeFile(res: ServerResponse, rootDir: string, relPath: string): b
   return true;
 }
 
+function serializeScenario(row: ScenarioRow) {
+  const handouts = JSON.parse(row.handouts_json || '{}') as SessionHandouts;
+  return {
+    id: row.id,
+    title: row.title,
+    body: row.body,
+    summary: row.summary,
+    publicHandout: handouts.public ?? '',
+    secretHandouts: handouts.secrets ?? {},
+    mysteries: JSON.parse(row.mysteries_json || '[]') as ScenarioMystery[],
+    npcs: JSON.parse(row.npcs_json || '[]') as ScenarioNpc[],
+    customSkills: JSON.parse(row.custom_skills_json || '[]') as SkillDef[],
+    licenseNote: row.license_note,
+    ownerId: row.owner_id,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at ?? row.created_at,
+  };
+}
+
 export function createAppServer(options: AppServerOptions): AppServerHandle {
   const db = openDatabase(options.dbPath);
+  ensureDefaultPreset(db);
   const wss = new WebSocketServer({ noServer: true });
   const wsClients = new Map<WebSocket, SocketClientMeta>();
+  let aiEngine: AiDlEngine;
 
   const findPlayerByToken = (token: string | null | undefined): PlayerRow | undefined => {
     if (!token) return undefined;
@@ -254,7 +318,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
     if (!session) throw new Error('セッションが見つからない');
 
     const rebuilt = rebuildSessionState(db, sessionId);
-    const allEvents = getActiveEvents(db, sessionId);
+    const allEvents = applyNarrationEdits(getActiveEvents(db, sessionId));
     const visibleEvents = filterEventsForViewer(allEvents, viewerPlayerId, viewerRole);
 
     const memberRows = db
@@ -268,21 +332,20 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
       .all(sessionId) as unknown as SessionMemberRow[];
 
     const scenarioRow = session.scenario_id
-      ? (db
-          .prepare('SELECT handouts_json, npcs_json, custom_skills_json FROM scenarios WHERE id = ?')
-          .get(session.scenario_id) as
-          | { handouts_json: string; npcs_json: string; custom_skills_json: string }
-          | undefined)
+      ? (db.prepare('SELECT * FROM scenarios WHERE id = ?').get(session.scenario_id) as ScenarioRow | undefined)
       : undefined;
 
-    const npcs = scenarioRow ? (JSON.parse(scenarioRow.npcs_json) as ScenarioNpc[]) : [];
-    const customSkills = scenarioRow ? (JSON.parse(scenarioRow.custom_skills_json) as SkillDef[]) : [];
-    const rawHandouts = scenarioRow ? (JSON.parse(scenarioRow.handouts_json) as SessionHandouts) : {};
+    const npcs = scenarioRow ? (JSON.parse(scenarioRow.npcs_json || '[]') as ScenarioNpc[]) : [];
+    const mysteries = scenarioRow ? (JSON.parse(scenarioRow.mysteries_json || '[]') as ScenarioMystery[]) : [];
+    const customSkills = scenarioRow ? (JSON.parse(scenarioRow.custom_skills_json || '[]') as SkillDef[]) : [];
+    const rawHandouts = scenarioRow ? (JSON.parse(scenarioRow.handouts_json || '{}') as SessionHandouts) : {};
     const handouts = {
       public: rawHandouts.public ?? '',
       secret: rawHandouts.secrets?.[viewerPlayerId] ?? null,
       allSecrets: viewerRole === 'host' ? (rawHandouts.secrets ?? {}) : undefined,
     };
+    const houseRulesObj = JSON.parse(session.house_rules_json || '{}') as { text?: string };
+    const aiConfig = parseSessionAiConfig(session.ai_config_json);
 
     const members = memberRows.map((m) => {
       const charRow = m.character_id
@@ -327,9 +390,27 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
         hostPlayerId: session.host_player_id,
       },
       viewer: { playerId: viewerPlayerId, role: viewerRole },
+      aiConfig,
+      aiStatus: aiEngine.getStatus(sessionId),
+      pendingApproval: viewerRole === 'host' ? rebuilt.pendingApproval : null,
+      memory: viewerRole === 'host' ? listMemories(db, sessionId) : undefined,
+      houseRules: typeof houseRulesObj.text === 'string' ? houseRulesObj.text : '',
+      scenario:
+        viewerRole === 'host' && scenarioRow
+          ? {
+              id: scenarioRow.id,
+              title: scenarioRow.title,
+              summary: scenarioRow.summary,
+              body: scenarioRow.body,
+              licenseNote: scenarioRow.license_note,
+            }
+          : undefined,
+      mysteries,
       npcs,
       customSkills,
       handouts,
+      round: rebuilt.round,
+      revealedHandouts: rebuilt.revealedHandouts,
       members,
       events: visibleEvents,
       pendingChecks: visiblePending,
@@ -349,6 +430,57 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
       meta.role = member.role;
       const snapshot = buildSnapshot(sessionId, meta.playerId, meta.role);
       ws.send(JSON.stringify({ type: 'snapshot', snapshot }));
+    }
+  };
+
+  aiEngine = new AiDlEngine(db, (sid) => broadcastSnapshot(sid));
+
+  // RP以外の発言は送信直後にAI-DLへ渡す（RPはログに追記するだけ）
+  const maybeStartAiOnChat = (
+    sessionId: string,
+    kind: 'action' | 'secret_to_dl' | 'rule_question',
+    sender: { playerId: string; playerName: string; characterName: string | null; text: string },
+  ): void => {
+    const session = getSession(sessionId);
+    if (!session || session.state !== 'playing') return;
+    const aiConfig = parseSessionAiConfig(session.ai_config_json);
+    if (!aiConfig.aiDlEnabled) return;
+    const rebuilt = rebuildSessionState(db, sessionId);
+    if (kind === 'rule_question') {
+      void aiEngine.runTurn(sessionId, {
+        skipGate: true,
+        ruleQuestion: {
+          playerName: sender.playerName,
+          characterName: sender.characterName,
+          text: sender.text,
+        },
+      });
+      return;
+    }
+    if (rebuilt.pendingApproval) return;
+    if (kind === 'secret_to_dl') {
+      void aiEngine.runTurn(sessionId, {
+        skipGate: true,
+        secretReplyTo: {
+          playerId: sender.playerId,
+          playerName: sender.playerName,
+          characterName: sender.characterName,
+        },
+      });
+      return;
+    }
+    if (rebuilt.pendingChecks.length > 0) return;
+    void aiEngine.runTurn(sessionId);
+  };
+
+  const maybeStartAiAfterChecks = (sessionId: string): void => {
+    const session = getSession(sessionId);
+    if (!session || session.state !== 'playing') return;
+    const aiConfig = parseSessionAiConfig(session.ai_config_json);
+    if (!aiConfig.aiDlEnabled) return;
+    const rebuilt = rebuildSessionState(db, sessionId);
+    if (rebuilt.pendingChecks.length === 0 && !rebuilt.pendingApproval) {
+      void aiEngine.runTurn(sessionId, { skipGate: true });
     }
   };
 
@@ -411,6 +543,14 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
           visibleTo,
         );
         broadcastSnapshot(meta.roomId);
+        if (kind !== 'rp') {
+          maybeStartAiOnChat(meta.roomId, kind, {
+            playerId: meta.playerId,
+            playerName,
+            characterName: ownChar?.name ?? null,
+            text,
+          });
+        }
         return;
       }
 
@@ -462,7 +602,92 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
 
       if (actionType === 'request_check') {
         if (!isHost) throw new Error('ホストのみ操作できます');
-        const kind = msg.kind === 'resonance' ? 'resonance' : 'skill';
+        const kind =
+          msg.kind === 'resonance' || msg.kind === 'possession' || msg.kind === 'opposed'
+            ? msg.kind
+            : 'skill';
+        const reason = typeof msg.reason === 'string' ? msg.reason.trim() : '';
+        const diceBonus = Number.isInteger(msg.diceBonus) ? Number(msg.diceBonus) : 0;
+        const requiredSuccesses = Number.isInteger(msg.requiredSuccesses)
+          ? Math.max(1, Number(msg.requiredSuccesses))
+          : 1;
+
+        if (kind === 'opposed') {
+          const opposedGroupId = generateId();
+          const targetPlayerId = typeof msg.targetPlayerId === 'string' ? msg.targetPlayerId : '';
+          const opponentPlayerId = typeof msg.opponentPlayerId === 'string' ? msg.opponentPlayerId : '';
+          const opponentNpc = typeof msg.opponentNpc === 'string' ? msg.opponentNpc.trim() : '';
+          const defender: 'a' | 'b' | 'none' =
+            msg.defender === 'a' || msg.defender === 'b' || msg.defender === 'none' ? msg.defender : 'b';
+          const customSkills = getCustomSkillsForSession(session);
+          const catalog = getSkillCatalog(customSkills);
+
+          const postSide = (playerId: string, skillId: string, specialty: string | undefined, side: 'a' | 'b', oppName: string) => {
+            const target = getMember(meta.roomId, playerId);
+            if (!target || !target.character_id) {
+              throw new Error('対象プレイヤーにキャラクターが割り当てられていません');
+            }
+            const charRow = db.prepare('SELECT * FROM characters WHERE id = ?').get(target.character_id) as
+              | CharacterRow
+              | undefined;
+            if (!charRow) throw new Error('キャラクターが見つかりません');
+            const abilities = JSON.parse(charRow.abilities_json) as Abilities;
+            const skills = JSON.parse(charRow.skills_json) as CharacterSkill[];
+            const resolved = resolveSkillForCheck(skills, skillId, {
+              catalog,
+              specialty,
+              quickStart: Boolean(session.quickstart),
+            });
+            const threshold = calcSkillThreshold(resolved.skillDef, abilities, resolved.level, resolved.chosenAbility);
+            appendEvent(db, meta.roomId, 'check_requested', {
+              checkId: generateId(),
+              kind: 'opposed',
+              opposedGroupId,
+              side,
+              defender,
+              opponentNpc: opponentPlayerId ? undefined : oppName,
+              targetPlayerId: playerId,
+              targetPlayerName: target.display_name ?? '',
+              characterId: charRow.id,
+              characterName: charRow.name,
+              skillId: resolved.skillDef.id,
+              skillName: resolved.specialty ? `${resolved.skillDef.name}：${resolved.specialty}` : resolved.skillDef.name,
+              specialty: resolved.specialty,
+              diceBonus,
+              requiredSuccesses: 1,
+              usedBaseSkill: resolved.usedBaseSkill,
+              numDice: resolved.level + diceBonus,
+              threshold,
+              reason: reason || `対抗判定（相手: ${oppName}）`,
+            });
+          };
+
+          const skillIdA = typeof msg.skillId === 'string' ? msg.skillId : 'undo';
+          const specA = typeof msg.specialty === 'string' && msg.specialty.trim() ? msg.specialty.trim() : undefined;
+          if (opponentPlayerId) {
+            const oppMem = getMember(meta.roomId, opponentPlayerId);
+            const oppChar = oppMem?.character_id
+              ? (db.prepare('SELECT name FROM characters WHERE id = ?').get(oppMem.character_id) as { name: string } | undefined)
+              : undefined;
+            const mainMem = getMember(meta.roomId, targetPlayerId);
+            const mainChar = mainMem?.character_id
+              ? (db.prepare('SELECT name FROM characters WHERE id = ?').get(mainMem.character_id) as { name: string } | undefined)
+              : undefined;
+            postSide(targetPlayerId, skillIdA, specA, 'a', oppChar?.name ?? oppMem?.display_name ?? '相手');
+            postSide(
+              opponentPlayerId,
+              typeof msg.opponentSkillId === 'string' ? msg.opponentSkillId : 'undo',
+              typeof msg.opponentSpecialty === 'string' && msg.opponentSpecialty.trim() ? msg.opponentSpecialty.trim() : undefined,
+              'b',
+              mainChar?.name ?? mainMem?.display_name ?? '相手',
+            );
+          } else {
+            postSide(targetPlayerId, skillIdA, specA, 'a', opponentNpc || 'NPC');
+          }
+          broadcastSnapshot(meta.roomId);
+          return;
+        }
+
         const targetPlayerId = typeof msg.targetPlayerId === 'string' ? msg.targetPlayerId : '';
         const target = getMember(meta.roomId, targetPlayerId);
         if (!target || !target.character_id) {
@@ -478,11 +703,6 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
         const abilities = JSON.parse(charRow.abilities_json) as Abilities;
         const skills = JSON.parse(charRow.skills_json) as CharacterSkill[];
         const emotions = JSON.parse(charRow.emotions_json) as ResonanceEmotions;
-        const diceBonus = Number.isInteger(msg.diceBonus) ? Number(msg.diceBonus) : 0;
-        const requiredSuccesses = Number.isInteger(msg.requiredSuccesses)
-          ? Math.max(1, Number(msg.requiredSuccesses))
-          : 1;
-        const reason = typeof msg.reason === 'string' ? msg.reason.trim() : '';
         const checkId = generateId();
 
         if (kind === 'skill') {
@@ -519,7 +739,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
           });
         } else {
           const strength = Number.isInteger(msg.strength) ? Number(msg.strength) : 5;
-          const increase = Number.isInteger(msg.increase) ? Number(msg.increase) : 1;
+          const increase = kind === 'possession' ? 1 : (Number.isInteger(msg.increase) ? Number(msg.increase) : 1);
           const emotion = typeof msg.emotion === 'string' ? msg.emotion.trim() : '';
           if (!emotion) throw new Error('共鳴感情が必要です');
           const curRes = charState?.resonanceLevel ?? charRow.resonance_initial;
@@ -527,7 +747,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
           const numDice = calcResonanceDice(curRes, match, diceBonus);
           appendEvent(db, meta.roomId, 'check_requested', {
             checkId,
-            kind: 'resonance',
+            kind,
             targetPlayerId,
             targetPlayerName: target.display_name ?? '',
             characterId: charRow.id,
@@ -582,7 +802,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
         const isProxy = pending.targetPlayerId !== meta.playerId;
 
         let payload: CheckRolledPayload;
-        if (pending.kind === 'skill') {
+        if (pending.kind === 'skill' || pending.kind === 'opposed') {
           const customSkills = getCustomSkillsForSession(session);
           const { resolved, result } = performSkillCheck({
             characterSkills: skills,
@@ -596,9 +816,58 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
             customSkills,
             rng: cryptoRng,
           });
+
+          let opposedOutcome: string | undefined;
+          if (pending.kind === 'opposed') {
+            if (pending.opponentNpc) {
+              const npcCheck = performSkillCheck({
+                characterSkills: [],
+                abilities: { 身体: 3, 器用: 3, 精神: 3, 五感: 3, 知力: 3, 魅力: 3, 社会: 3, 運勢: 3 },
+                skillId: 'undo',
+                diceBonus: 1,
+                rng: cryptoRng,
+              }).result;
+              const isAttacker = pending.defender !== pending.side;
+              const oppRes = isAttacker
+                ? performOpposedCheck(result, npcCheck, pending.defender !== 'none')
+                : performOpposedCheck(npcCheck, result, pending.defender !== 'none');
+              const win =
+                oppRes.winner === 'draw'
+                  ? '引き分け'
+                  : (oppRes.winner === 'attacker') === isAttacker
+                    ? `${pending.characterName}の勝利`
+                    : `${pending.opponentNpc}の勝利`;
+              opposedOutcome = `${pending.opponentNpc}（成功数${npcCheck.successes}）との対抗 → ${win}`;
+            } else if (pending.opposedGroupId) {
+              const peer = getActiveEvents(db, meta.roomId).find(
+                (ev) =>
+                  ev.type === 'check_rolled' &&
+                  ev.payload.kind === 'opposed' &&
+                  ev.payload.opposedGroupId === pending.opposedGroupId,
+              );
+              if (peer) {
+                const peerResult = peer.payload.result as CheckRolledPayload['result'];
+                const peerName = String(peer.payload.characterName ?? '相手');
+                const isAttacker = pending.defender !== pending.side;
+                const oppRes = isAttacker
+                  ? performOpposedCheck(result, peerResult, pending.defender !== 'none')
+                  : performOpposedCheck(peerResult, result, pending.defender !== 'none');
+                const win =
+                  oppRes.winner === 'draw'
+                    ? '引き分け'
+                    : (oppRes.winner === 'attacker') === isAttacker
+                      ? `${pending.characterName}の勝利`
+                      : `${peerName}の勝利`;
+                opposedOutcome = `${peerName}（成功数${peerResult.successes}）との対抗 → ${win}`;
+              } else {
+                opposedOutcome = '相手の判定待ち';
+              }
+            }
+          }
+
           payload = {
             checkId: pending.checkId,
-            kind: 'skill',
+            kind: pending.kind,
             characterId: pending.characterId,
             characterName: pending.characterName,
             rolledByPlayerId: meta.playerId,
@@ -609,7 +878,70 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
               ? `${resolved.skillDef.name}：${resolved.specialty}`
               : resolved.skillDef.name,
             result,
+            ...(pending.reason?.includes('憑依抵抗') ? { isPossessionResistance: true } : {}),
+            ...(pending.opposedGroupId ? { opposedGroupId: pending.opposedGroupId } : {}),
+            ...(opposedOutcome ? { opposedOutcome } : {}),
           };
+        } else if (pending.kind === 'possession') {
+          const voluntarySurrender = Boolean(msg.voluntarySurrender);
+          const posResult = performPossessionCheck({
+            pcEmotions: emotions,
+            targetEmotion: pending.emotion ?? '',
+            currentLevel: curRes,
+            strength: pending.strength ?? 5,
+            mental: abilities['精神'],
+            diceBonus: pending.diceBonus,
+            harmonyBonus,
+            quickStart: Boolean(session.quickstart),
+            rng: cryptoRng,
+          });
+          payload = {
+            checkId: pending.checkId,
+            kind: 'possession',
+            characterId: pending.characterId,
+            characterName: pending.characterName,
+            rolledByPlayerId: meta.playerId,
+            rolledByName: playerName,
+            isProxy,
+            usedHarmony,
+            emotion: pending.emotion,
+            match: posResult.match,
+            result: posResult.check,
+            previousResonanceLevel: posResult.previousLevel,
+            newResonanceLevel: posResult.newLevel,
+            howling: false,
+            deviated: posResult.deviated,
+            needsResistanceCheck: posResult.needsResistanceCheck && !voluntarySurrender,
+            voluntarySurrender: voluntarySurrender && posResult.canVoluntarilySurrender,
+          };
+          appendEvent(db, meta.roomId, 'check_rolled', payload as unknown as Record<string, unknown>);
+          if (posResult.needsResistanceCheck && !voluntarySurrender) {
+            const egoRes = resolveSkillForCheck(skills, 'jiga', {
+              catalog: getSkillCatalog(getCustomSkillsForSession(session)),
+              quickStart: Boolean(session.quickstart),
+            });
+            const egoTh = calcSkillThreshold(egoRes.skillDef, abilities, egoRes.level, egoRes.chosenAbility);
+            appendEvent(db, meta.roomId, 'check_requested', {
+              checkId: generateId(),
+              kind: 'skill',
+              targetPlayerId: pending.targetPlayerId,
+              targetPlayerName: pending.targetPlayerName,
+              characterId: pending.characterId,
+              characterName: pending.characterName,
+              skillId: 'jiga',
+              skillName: '＊自我',
+              diceBonus: 0,
+              requiredSuccesses: 1,
+              usedBaseSkill: true,
+              numDice: egoRes.level,
+              threshold: egoTh,
+              relatedCheckId: pending.checkId,
+              reason: '憑依抵抗（失敗で【憑依】）',
+            });
+          }
+          broadcastSnapshot(meta.roomId);
+          maybeStartAiAfterChecks(meta.roomId);
+          return;
         } else {
           const resResult = performResonanceCheck({
             pcEmotions: emotions,
@@ -622,6 +954,22 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
             quickStart: Boolean(session.quickstart),
             rng: cryptoRng,
           });
+          let howlingRoll: number | undefined;
+          let howlingText: string | undefined;
+          if (resResult.howling) {
+            howlingRoll = rollHowlingTable(cryptoRng);
+            if (session.scenario_id) {
+              const scRow = db
+                .prepare('SELECT mysteries_json FROM scenarios WHERE id = ?')
+                .get(session.scenario_id) as { mysteries_json: string } | undefined;
+              const mysteries = scRow ? (JSON.parse(scRow.mysteries_json || '[]') as ScenarioMystery[]) : [];
+              const targetMystery =
+                mysteries.find((m) => m.emotion && pending.emotion?.includes(m.emotion)) ?? mysteries[0];
+              if (targetMystery?.resonanceTable?.[howlingRoll - 1]) {
+                howlingText = targetMystery.resonanceTable[howlingRoll - 1];
+              }
+            }
+          }
           payload = {
             checkId: pending.checkId,
             kind: 'resonance',
@@ -637,12 +985,35 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
             previousResonanceLevel: resResult.previousLevel,
             newResonanceLevel: resResult.newLevel,
             howling: resResult.howling,
+            howlingRoll,
+            howlingText,
             deviated: resResult.deviated,
           };
         }
 
         appendEvent(db, meta.roomId, 'check_rolled', payload as unknown as Record<string, unknown>);
         broadcastSnapshot(meta.roomId);
+        maybeStartAiAfterChecks(meta.roomId);
+        return;
+      }
+
+      if (actionType === 'possession_surrender') {
+        if (isSpectator) throw new Error('観戦者は操作できません');
+        const characterId = typeof msg.characterId === 'string' ? msg.characterId : ownChar?.id ?? '';
+        const cancelCheckId = typeof msg.cancelCheckId === 'string' ? msg.cancelCheckId : undefined;
+        if (!characterId) throw new Error('キャラクターが指定されていません');
+        const charRow = db.prepare('SELECT id, name, owner_id FROM characters WHERE id = ?').get(characterId) as
+          | { id: string; name: string; owner_id: string }
+          | undefined;
+        if (!charRow) throw new Error('キャラクターが見つかりません');
+        if (charRow.owner_id !== meta.playerId && !isHost) throw new Error('権限がありません');
+        appendEvent(db, meta.roomId, 'possession_surrender', {
+          characterId: charRow.id,
+          characterName: charRow.name,
+          cancelCheckId,
+        });
+        broadcastSnapshot(meta.roomId);
+        maybeStartAiAfterChecks(meta.roomId);
         return;
       }
 
@@ -707,6 +1078,117 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
         appendEvent(db, meta.roomId, 'stop_signal', {
           message: 'ストップが押されました。表現や展開を和らげて進めてください。',
         });
+        broadcastSnapshot(meta.roomId);
+        const aiConfig = parseSessionAiConfig(session.ai_config_json);
+        if (aiConfig.aiDlEnabled && session.state === 'playing') {
+          void aiEngine.runTurn(meta.roomId, { skipGate: true, softenStop: true });
+        }
+        return;
+      }
+
+      if (actionType === 'trigger_ai_turn') {
+        if (!isHost) throw new Error('ホストのみ操作できます');
+        const skipGate = Boolean(msg.skipGate);
+        const extraDirective = typeof msg.directive === 'string' && msg.directive.trim() ? msg.directive.trim() : undefined;
+        void aiEngine.runTurn(meta.roomId, { skipGate, extraDirective });
+        return;
+      }
+
+      if (actionType === 'regenerate_narration') {
+        if (!isHost) throw new Error('ホストのみ操作できます');
+        const directive = typeof msg.directive === 'string' && msg.directive.trim() ? msg.directive.trim() : undefined;
+        void aiEngine.regenerateLastNarration(meta.roomId, directive);
+        return;
+      }
+
+      if (actionType === 'edit_narration') {
+        if (!isHost) throw new Error('ホストのみ操作できます');
+        const targetEventId = typeof msg.targetEventId === 'string' ? msg.targetEventId : '';
+        const rawSegs = Array.isArray(msg.segments) ? msg.segments : [];
+        const segments: NarrationSegment[] = rawSegs
+          .map((s) => {
+            const item = s as Record<string, unknown>;
+            return {
+              speaker: typeof item.speaker === 'string' && item.speaker.trim() ? item.speaker.trim() : 'narration',
+              ...(typeof item.expression === 'string' && item.expression.trim() ? { expression: item.expression.trim() } : {}),
+              ...(typeof item.style === 'string' && item.style.trim() ? { style: item.style.trim() } : {}),
+              text: typeof item.text === 'string' ? item.text.trim() : '',
+            };
+          })
+          .filter((s) => s.text.length > 0);
+        if (!targetEventId || segments.length === 0) throw new Error('編集対象または本文が不正です');
+        appendEvent(db, meta.roomId, 'dl_narration_edited', { targetEventId, segments });
+        broadcastSnapshot(meta.roomId);
+        return;
+      }
+
+      if (actionType === 'dl_instruction') {
+        if (!isHost) throw new Error('ホストのみ操作できます');
+        const text = typeof msg.text === 'string' ? msg.text.trim() : '';
+        if (!text) throw new Error('指示が空です');
+        appendEvent(db, meta.roomId, 'dl_instruction', { text }, meta.playerId);
+        broadcastSnapshot(meta.roomId);
+        return;
+      }
+
+      if (actionType === 'approve_pending_narration') {
+        if (!isHost) throw new Error('ホストのみ操作できます');
+        const rebuilt = rebuildSessionState(db, meta.roomId);
+        const pending = rebuilt.pendingApproval;
+        if (!pending) throw new Error('確認待ちの描写がありません');
+        const rawSegs = Array.isArray(msg.segments) ? msg.segments : pending.segments;
+        const segments: NarrationSegment[] = rawSegs
+          .map((s) => {
+            const item = s as Record<string, unknown>;
+            return {
+              speaker: typeof item.speaker === 'string' && item.speaker.trim() ? item.speaker.trim() : 'narration',
+              ...(typeof item.expression === 'string' && item.expression.trim() ? { expression: item.expression.trim() } : {}),
+              ...(typeof item.style === 'string' && item.style.trim() ? { style: item.style.trim() } : {}),
+              text: typeof item.text === 'string' ? item.text.trim() : '',
+            };
+          })
+          .filter((s) => s.text.length > 0);
+        if (segments.length === 0) throw new Error('公開する描写が空です');
+        appendEvent(db, meta.roomId, 'dl_narration_pending_resolved', {
+          targetEventId: pending.eventId,
+          resolution: 'approved',
+        });
+        appendEvent(db, meta.roomId, 'dl_narration', {
+          aiTurnId: pending.aiTurnId,
+          segments,
+        });
+        broadcastSnapshot(meta.roomId);
+        return;
+      }
+
+      if (actionType === 'reject_pending_narration') {
+        if (!isHost) throw new Error('ホストのみ操作できます');
+        const rebuilt = rebuildSessionState(db, meta.roomId);
+        const pending = rebuilt.pendingApproval;
+        if (!pending) throw new Error('確認待ちの描写がありません');
+        const regenerate = Boolean(msg.regenerate);
+        const directive = typeof msg.directive === 'string' && msg.directive.trim()
+          ? msg.directive.trim()
+          : '秘匿情報に含まれる語句やほのめかしを一切含めずに書き直してください。';
+        appendEvent(db, meta.roomId, 'dl_narration_pending_resolved', {
+          targetEventId: pending.eventId,
+          resolution: regenerate ? 'regenerated' : 'rejected',
+        });
+        if (pending.aiTurnId) {
+          invalidateEventsByAiTurn(db, meta.roomId, pending.aiTurnId);
+        }
+        broadcastSnapshot(meta.roomId);
+        if (regenerate) {
+          void aiEngine.runTurn(meta.roomId, { skipGate: true, extraDirective: directive });
+        }
+        return;
+      }
+
+      if (actionType === 'update_ai_config') {
+        if (!isHost) throw new Error('ホストのみ操作できます');
+        const current = parseSessionAiConfig(session.ai_config_json);
+        const next = normalizeSessionAiConfig(msg.aiConfig, current);
+        db.prepare('UPDATE sessions SET ai_config_json = ? WHERE id = ?').run(JSON.stringify(next), meta.roomId);
         broadcastSnapshot(meta.roomId);
         return;
       }
@@ -819,6 +1301,145 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
         if (method === 'GET' && path === '/api/me') {
           sendJson(res, 200, { player: { id: player.id, displayName: player.display_name } });
           return;
+        }
+
+        // LLM プリセット・接続テスト
+        if (method === 'GET' && path === '/api/llm/presets') {
+          sendJson(res, 200, { presets: listLlmPresets(db) });
+          return;
+        }
+        if (method === 'POST' && path === '/api/llm/presets') {
+          const body = await readJsonBody(req);
+          const preset = createLlmPreset(db, body);
+          sendJson(res, 201, { preset });
+          return;
+        }
+        const presetMatch = /^\/api\/llm\/presets\/([^/]+)$/.exec(path);
+        if (presetMatch) {
+          const presetId = presetMatch[1]!;
+          if (method === 'PUT') {
+            const body = await readJsonBody(req);
+            const preset = updateLlmPreset(db, presetId, body);
+            sendJson(res, 200, { preset });
+            return;
+          }
+          if (method === 'DELETE') {
+            deleteLlmPreset(db, presetId);
+            sendJson(res, 200, { deleted: true });
+            return;
+          }
+        }
+        if (method === 'POST' && path === '/api/llm/test') {
+          const body = await readJsonBody(req);
+          const runtime = buildRuntimeConfigFromInput(db, body);
+          const result = await testLlmConnection(runtime);
+          sendJson(res, 200, result);
+          return;
+        }
+
+        // シナリオ管理（owner_id が一致するか未設定のシナリオのみ返す）
+        if (method === 'GET' && path === '/api/scenarios') {
+          const rows = db
+            .prepare('SELECT * FROM scenarios WHERE owner_id = ? ORDER BY COALESCE(updated_at, created_at) DESC')
+            .all(player.id) as unknown as ScenarioRow[];
+          sendJson(res, 200, { scenarios: rows.map(serializeScenario) });
+          return;
+        }
+        if (method === 'POST' && path === '/api/scenarios') {
+          const body = await readJsonBody(req);
+          const title = typeof body.title === 'string' ? body.title.trim() : '';
+          if (!title) {
+            sendJson(res, 400, { error: 'シナリオタイトルを入力してください' });
+            return;
+          }
+          const id = generateId();
+          const now = new Date().toISOString();
+          const handouts: SessionHandouts = {
+            public: typeof body.publicHandout === 'string' ? body.publicHandout : '',
+            secrets:
+              body.secretHandouts && typeof body.secretHandouts === 'object'
+                ? (body.secretHandouts as Record<string, string>)
+                : {},
+          };
+          db.prepare(
+            `INSERT INTO scenarios (id, title, body, summary, handouts_json, mysteries_json, npcs_json, custom_skills_json, license_note, owner_id, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ).run(
+            id,
+            title,
+            typeof body.body === 'string' ? body.body : '',
+            typeof body.summary === 'string' ? body.summary : '',
+            JSON.stringify(handouts),
+            JSON.stringify(Array.isArray(body.mysteries) ? body.mysteries : []),
+            JSON.stringify(Array.isArray(body.npcs) ? body.npcs : []),
+            JSON.stringify(Array.isArray(body.customSkills) ? body.customSkills : []),
+            typeof body.licenseNote === 'string' ? body.licenseNote : '',
+            player.id,
+            now,
+            now,
+          );
+          const saved = db.prepare('SELECT * FROM scenarios WHERE id = ?').get(id) as unknown as ScenarioRow;
+          sendJson(res, 201, { scenario: serializeScenario(saved) });
+          return;
+        }
+        const scenarioMatch = /^\/api\/scenarios\/([^/]+)$/.exec(path);
+        if (scenarioMatch) {
+          const scenarioId = scenarioMatch[1]!;
+          const row = db.prepare('SELECT * FROM scenarios WHERE id = ?').get(scenarioId) as ScenarioRow | undefined;
+          if (!row) {
+            sendJson(res, 404, { error: 'シナリオが見つかりません' });
+            return;
+          }
+          if (row.owner_id !== player.id) {
+            sendJson(res, 403, { error: '権限がありません' });
+            return;
+          }
+          if (method === 'GET') {
+            sendJson(res, 200, { scenario: serializeScenario(row) });
+            return;
+          }
+          if (method === 'PUT') {
+            const body = await readJsonBody(req);
+            const curHandouts = JSON.parse(row.handouts_json || '{}') as SessionHandouts;
+            const nextHandouts: SessionHandouts = {
+              public: typeof body.publicHandout === 'string' ? body.publicHandout : (curHandouts.public ?? ''),
+              secrets:
+                body.secretHandouts && typeof body.secretHandouts === 'object'
+                  ? (body.secretHandouts as Record<string, string>)
+                  : (curHandouts.secrets ?? {}),
+            };
+            const now = new Date().toISOString();
+            db.prepare(
+              `UPDATE scenarios
+               SET title = ?, body = ?, summary = ?, handouts_json = ?, mysteries_json = ?,
+                   npcs_json = ?, custom_skills_json = ?, license_note = ?, updated_at = ?
+               WHERE id = ?`,
+            ).run(
+              typeof body.title === 'string' && body.title.trim() ? body.title.trim() : row.title,
+              typeof body.body === 'string' ? body.body : row.body,
+              typeof body.summary === 'string' ? body.summary : row.summary,
+              JSON.stringify(nextHandouts),
+              JSON.stringify(Array.isArray(body.mysteries) ? body.mysteries : JSON.parse(row.mysteries_json || '[]')),
+              JSON.stringify(Array.isArray(body.npcs) ? body.npcs : JSON.parse(row.npcs_json || '[]')),
+              JSON.stringify(Array.isArray(body.customSkills) ? body.customSkills : JSON.parse(row.custom_skills_json || '[]')),
+              typeof body.licenseNote === 'string' ? body.licenseNote : row.license_note,
+              now,
+              scenarioId,
+            );
+            const updated = db.prepare('SELECT * FROM scenarios WHERE id = ?').get(scenarioId) as unknown as ScenarioRow;
+            sendJson(res, 200, { scenario: serializeScenario(updated) });
+            return;
+          }
+          if (method === 'DELETE') {
+            const used = db.prepare('SELECT id FROM sessions WHERE scenario_id = ? LIMIT 1').get(scenarioId);
+            if (used) {
+              sendJson(res, 409, { error: 'このシナリオを使用中のルームがあるため削除できません' });
+              return;
+            }
+            db.prepare('DELETE FROM scenarios WHERE id = ?').run(scenarioId);
+            sendJson(res, 200, { deleted: true });
+            return;
+          }
         }
 
         if (method === 'POST' && path === '/api/uploads/avatar') {
@@ -1072,31 +1693,66 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
           const sceneTitle = typeof body.sceneTitle === 'string' && body.sceneTitle.trim() ? body.sceneTitle.trim() : '導入';
           const quickstart = body.quickstart ? 1 : 0;
           const now = new Date().toISOString();
-          const scenarioId = generateId();
-          const npcs = Array.isArray(body.npcs) ? body.npcs : [];
-          const customSkills = Array.isArray(body.customSkills) ? body.customSkills : [];
-          const handouts: SessionHandouts = {
-            public: typeof body.publicHandout === 'string' ? body.publicHandout : '',
-            secrets: body.secretHandouts && typeof body.secretHandouts === 'object' ? (body.secretHandouts as Record<string, string>) : {},
-          };
-          db.prepare(
-            `INSERT INTO scenarios (id, title, body, summary, handouts_json, npcs_json, custom_skills_json, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          ).run(
-            scenarioId,
-            title,
-            typeof body.scenarioBody === 'string' ? body.scenarioBody : '',
-            typeof body.summary === 'string' ? body.summary : '',
-            JSON.stringify(handouts),
-            JSON.stringify(npcs),
-            JSON.stringify(customSkills),
-            now,
-          );
+          let scenarioId = '';
+          if (typeof body.scenarioId === 'string' && body.scenarioId.trim()) {
+            const existingSc = db
+              .prepare('SELECT id, owner_id FROM scenarios WHERE id = ?')
+              .get(body.scenarioId.trim()) as { id: string; owner_id: string | null } | undefined;
+            if (!existingSc || existingSc.owner_id !== player.id) {
+              sendJson(res, 400, { error: '指定されたシナリオが見つかりません' });
+              return;
+            }
+            scenarioId = existingSc.id;
+          } else {
+            scenarioId = generateId();
+            const npcs = Array.isArray(body.npcs) ? body.npcs : [];
+            const mysteries = Array.isArray(body.mysteries) ? body.mysteries : [];
+            const customSkills = Array.isArray(body.customSkills) ? body.customSkills : [];
+            const handouts: SessionHandouts = {
+              public: typeof body.publicHandout === 'string' ? body.publicHandout : '',
+              secrets:
+                body.secretHandouts && typeof body.secretHandouts === 'object'
+                  ? (body.secretHandouts as Record<string, string>)
+                  : {},
+            };
+            db.prepare(
+              `INSERT INTO scenarios (id, title, body, summary, handouts_json, mysteries_json, npcs_json, custom_skills_json, license_note, owner_id, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            ).run(
+              scenarioId,
+              title,
+              typeof body.scenarioBody === 'string' ? body.scenarioBody : '',
+              typeof body.summary === 'string' ? body.summary : '',
+              JSON.stringify(handouts),
+              JSON.stringify(mysteries),
+              JSON.stringify(npcs),
+              JSON.stringify(customSkills),
+              typeof body.licenseNote === 'string' ? body.licenseNote : '',
+              player.id,
+              now,
+              now,
+            );
+          }
+          const houseRulesObj =
+            typeof body.houseRules === 'string' ? { text: body.houseRules } : (body.houseRules ?? {});
+          // 既存のPhase 2結合テスト互換のため、aiDlEnabled 未指定時は false を既定にする
+          const aiConfig = normalizeSessionAiConfig(body.aiConfig);
           const roomId = generateId();
           db.prepare(
-            `INSERT INTO sessions (id, title, scene_title, passphrase_hash, host_player_id, scenario_id, state, quickstart, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, 'playing', ?, ?)`,
-          ).run(roomId, title, sceneTitle, hashPassphrase(passphrase), player.id, scenarioId, quickstart, now);
+            `INSERT INTO sessions (id, title, scene_title, passphrase_hash, host_player_id, scenario_id, state, house_rules_json, quickstart, ai_config_json, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'playing', ?, ?, ?, ?)`,
+          ).run(
+            roomId,
+            title,
+            sceneTitle,
+            hashPassphrase(passphrase),
+            player.id,
+            scenarioId,
+            JSON.stringify(houseRulesObj),
+            quickstart,
+            JSON.stringify(aiConfig),
+            now,
+          );
 
           const characterId = typeof body.characterId === 'string' && body.characterId ? body.characterId : null;
           db.prepare(
@@ -1108,10 +1764,11 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
           return;
         }
 
-        const roomMatch = /^\/api\/rooms\/([^/]+)(?:\/(join|member|state|handover|export))?$/.exec(path);
+        const roomMatch = /^\/api\/rooms\/([^/]+)(?:\/(join|member|state|handover|export|prep|memory))?(?:\/([^/]+))?$/.exec(path);
         if (roomMatch) {
           const roomId = roomMatch[1]!;
           const sub = roomMatch[2];
+          const subId = roomMatch[3];
           const session = getSession(roomId);
           if (!session) {
             sendJson(res, 404, { error: 'ルームが見つかりません' });
@@ -1220,6 +1877,114 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
             return;
           }
 
+          if (method === 'PUT' && sub === 'prep') {
+            if (member.role !== 'host') {
+              sendJson(res, 403, { error: 'ホストのみ準備内容を更新できます' });
+              return;
+            }
+            const body = await readJsonBody(req);
+            if (body.aiConfig !== undefined) {
+              const nextAi = normalizeSessionAiConfig(body.aiConfig, parseSessionAiConfig(session.ai_config_json));
+              db.prepare('UPDATE sessions SET ai_config_json = ? WHERE id = ?').run(JSON.stringify(nextAi), roomId);
+            }
+            if (typeof body.quickstart === 'boolean') {
+              db.prepare('UPDATE sessions SET quickstart = ? WHERE id = ?').run(body.quickstart ? 1 : 0, roomId);
+            }
+            if (body.houseRules !== undefined) {
+              const hr = typeof body.houseRules === 'string' ? { text: body.houseRules } : body.houseRules;
+              db.prepare('UPDATE sessions SET house_rules_json = ? WHERE id = ?').run(JSON.stringify(hr), roomId);
+            }
+            if (session.scenario_id) {
+              const sc = db.prepare('SELECT * FROM scenarios WHERE id = ?').get(session.scenario_id) as ScenarioRow | undefined;
+              if (sc) {
+                const curHandouts = JSON.parse(sc.handouts_json || '{}') as SessionHandouts;
+                const nextHandouts: SessionHandouts = {
+                  public: typeof body.publicHandout === 'string' ? body.publicHandout : (curHandouts.public ?? ''),
+                  secrets:
+                    body.secretHandouts && typeof body.secretHandouts === 'object'
+                      ? (body.secretHandouts as Record<string, string>)
+                      : (curHandouts.secrets ?? {}),
+                };
+                db.prepare(
+                  `UPDATE scenarios
+                   SET title = ?, body = ?, summary = ?, handouts_json = ?, mysteries_json = ?,
+                       npcs_json = ?, custom_skills_json = ?, license_note = ?, updated_at = ?
+                   WHERE id = ?`,
+                ).run(
+                  typeof body.scenarioTitle === 'string' && body.scenarioTitle.trim() ? body.scenarioTitle.trim() : sc.title,
+                  typeof body.scenarioBody === 'string' ? body.scenarioBody : sc.body,
+                  typeof body.summary === 'string' ? body.summary : sc.summary,
+                  JSON.stringify(nextHandouts),
+                  JSON.stringify(Array.isArray(body.mysteries) ? body.mysteries : JSON.parse(sc.mysteries_json || '[]')),
+                  JSON.stringify(Array.isArray(body.npcs) ? body.npcs : JSON.parse(sc.npcs_json || '[]')),
+                  JSON.stringify(Array.isArray(body.customSkills) ? body.customSkills : JSON.parse(sc.custom_skills_json || '[]')),
+                  typeof body.licenseNote === 'string' ? body.licenseNote : sc.license_note,
+                  new Date().toISOString(),
+                  session.scenario_id,
+                );
+              }
+            }
+            if (Array.isArray(body.memberAssignments)) {
+              for (const item of body.memberAssignments as Array<{ playerId?: string; characterId?: string | null }>) {
+                if (typeof item.playerId !== 'string') continue;
+                db.prepare(
+                  'UPDATE session_members SET character_id = ? WHERE session_id = ? AND player_id = ?',
+                ).run(item.characterId ?? null, roomId, item.playerId);
+              }
+            }
+            rebuildSessionState(db, roomId);
+            broadcastSnapshot(roomId);
+            sendJson(res, 200, { state: buildSnapshot(roomId, player.id, member.role) });
+            return;
+          }
+
+          if (sub === 'memory') {
+            if (member.role !== 'host') {
+              sendJson(res, 403, { error: 'ホストのみ記憶を操作できます' });
+              return;
+            }
+            if (method === 'GET' && !subId) {
+              sendJson(res, 200, { memory: listMemories(db, roomId) });
+              return;
+            }
+            if (method === 'POST' && subId === 'summarize') {
+              const aiConfig = parseSessionAiConfig(session.ai_config_json);
+              const preset = resolvePresetForPurpose(db, aiConfig, 'summary');
+              const updated = await summarizeMemory(db, roomId, preset, true);
+              broadcastSnapshot(roomId);
+              sendJson(res, 200, { summary: updated, memory: listMemories(db, roomId) });
+              return;
+            }
+            if (method === 'POST' && !subId) {
+              const body = await readJsonBody(req);
+              const kind: MemoryKind =
+                body.kind === 'summary' || body.kind === 'npc' ? body.kind : 'fact';
+              const entry = upsertMemory(db, roomId, { kind, content: String(body.content ?? '') });
+              broadcastSnapshot(roomId);
+              sendJson(res, 201, { entry, memory: listMemories(db, roomId) });
+              return;
+            }
+            if (method === 'PUT' && subId) {
+              const body = await readJsonBody(req);
+              const kind: MemoryKind =
+                body.kind === 'summary' || body.kind === 'npc' ? body.kind : 'fact';
+              const entry = upsertMemory(db, roomId, {
+                id: subId,
+                kind,
+                content: String(body.content ?? ''),
+              });
+              broadcastSnapshot(roomId);
+              sendJson(res, 200, { entry, memory: listMemories(db, roomId) });
+              return;
+            }
+            if (method === 'DELETE' && subId) {
+              deleteMemory(db, roomId, subId);
+              broadcastSnapshot(roomId);
+              sendJson(res, 200, { deleted: true, memory: listMemories(db, roomId) });
+              return;
+            }
+          }
+
           if (method === 'GET' && sub === 'export') {
             const format = url.searchParams.get('format') === 'html' ? 'html' : 'txt';
             const includeSecrets = url.searchParams.get('includeSecrets') === '1';
@@ -1283,6 +2048,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
     server,
     db,
     async close() {
+      aiEngine.dispose();
       for (const ws of wsClients.keys()) ws.close();
       wsClients.clear();
       await new Promise<void>((res, rej) => wss.close((err) => (err ? rej(err) : res())));

@@ -1,0 +1,520 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer, type Server } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { AddressInfo } from 'node:net';
+import { WebSocket } from 'ws';
+import { createAppServer } from '../app.ts';
+
+interface JsonObj {
+  [key: string]: unknown;
+}
+
+class WsClient {
+  ws: WebSocket;
+  queue: JsonObj[] = [];
+  waiters: Array<{ pred: (m: JsonObj) => boolean; resolve: (m: JsonObj) => void }> = [];
+
+  constructor(url: string) {
+    this.ws = new WebSocket(url);
+    this.ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as JsonObj;
+      const idx = this.waiters.findIndex((w) => w.pred(msg));
+      if (idx >= 0) {
+        const [waiter] = this.waiters.splice(idx, 1);
+        waiter!.resolve(msg);
+      } else {
+        this.queue.push(msg);
+      }
+    });
+  }
+
+  async open(): Promise<void> {
+    if (this.ws.readyState === WebSocket.OPEN) return;
+    await new Promise<void>((res, rej) => {
+      this.ws.once('open', () => res());
+      this.ws.once('error', rej);
+    });
+  }
+
+  async next(pred: (m: JsonObj) => boolean = () => true, timeoutMs = 6000): Promise<JsonObj> {
+    const idx = this.queue.findIndex(pred);
+    if (idx >= 0) {
+      const [item] = this.queue.splice(idx, 1);
+      return item!;
+    }
+    return new Promise<JsonObj>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('WS待機タイムアウト')), timeoutMs);
+      this.waiters.push({
+        pred,
+        resolve: (m) => {
+          clearTimeout(timer);
+          resolve(m);
+        },
+      });
+    });
+  }
+
+  send(data: JsonObj): void {
+    this.ws.send(JSON.stringify(data));
+  }
+
+  close(): void {
+    this.ws.close();
+  }
+}
+
+function startMockLlm(): Promise<{
+  server: Server;
+  url: string;
+  setHandler: (fn: (body: JsonObj, callNo: number) => { content?: string; toolCalls?: Array<{ id: string; name: string; args: JsonObj }> }) => void;
+  resetCount: () => void;
+  requests: JsonObj[];
+}> {
+  let count = 0;
+  const requests: JsonObj[] = [];
+  let handler = (_body: JsonObj, _n: number): { content?: string; toolCalls?: Array<{ id: string; name: string; args: JsonObj }> } => ({
+    content: '{"segments":[{"speaker":"narration","text":"テスト描写。"}]}',
+  });
+
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as JsonObj;
+    requests.push(body);
+    count++;
+    const reply = handler(body, count);
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+    });
+    const send = (obj: unknown) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
+    if (reply.toolCalls?.length) {
+      send({
+        choices: [
+          {
+            delta: {
+              content: reply.content ?? '',
+              tool_calls: reply.toolCalls.map((tc, index) => ({
+                index,
+                id: tc.id,
+                type: 'function',
+                function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+              })),
+            },
+            finish_reason: 'tool_calls',
+          },
+        ],
+      });
+    } else {
+      send({
+        choices: [
+          {
+            delta: { content: reply.content ?? '' },
+            finish_reason: 'stop',
+          },
+        ],
+      });
+    }
+    send({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } });
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const port = (server.address() as AddressInfo).port;
+      resolve({
+        server,
+        url: `http://127.0.0.1:${port}/v1`,
+        setHandler: (fn) => {
+          handler = fn;
+        },
+        resetCount: () => {
+          count = 0;
+        },
+        requests,
+      });
+    });
+  });
+}
+
+async function api(baseUrl: string, path: string, opts: { method?: string; token?: string; body?: unknown } = {}) {
+  const res = await fetch(`${baseUrl}${path}`, {
+    method: opts.method ?? 'GET',
+    headers: {
+      ...(opts.token ? { Authorization: `Bearer ${opts.token}` } : {}),
+      ...(opts.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    },
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+  });
+  return { status: res.status, data: (await res.json()) as JsonObj };
+}
+
+test('AI-DL E2E: プリセット・接続テスト・gate再試行・ツール・PC除外・秘密漏れ・作り直し・書き換え・ストップ・要約', async (t) => {
+  const mock = await startMockLlm();
+  const dir = mkdtempSync(join(tmpdir(), 'emoklore-ai-e2e-'));
+  const app = createAppServer({ dbPath: join(dir, 'test.sqlite'), uploadsDir: join(dir, 'uploads') });
+  await new Promise<void>((res) => app.server.listen(0, '127.0.0.1', () => res()));
+  const baseUrl = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
+  const wsBase = `ws://127.0.0.1:${(app.server.address() as AddressInfo).port}/ws`;
+
+  t.after(async () => {
+    await app.close();
+    await new Promise<void>((res) => mock.server.close(() => res()));
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // プレイヤー作成
+  const hostReg = await api(baseUrl, '/api/players', { method: 'POST', body: { displayName: 'ホスト' } });
+  const plReg = await api(baseUrl, '/api/players', { method: 'POST', body: { displayName: 'Aさん' } });
+  const hostToken = hostReg.data.token as string;
+  const plToken = plReg.data.token as string;
+  const plId = (plReg.data.player as JsonObj).id as string;
+
+  // LLMプリセット作成とAPIキー秘匿確認
+  const presetRes = await api(baseUrl, '/api/llm/presets', {
+    method: 'POST',
+    token: hostToken,
+    body: {
+      name: 'MockLLM',
+      baseUrl: mock.url,
+      model: 'mock-model',
+      apiKey: 'sk-my-secret-9876',
+      sampling: { temperature: 0.7, presence_penalty: 0 },
+      extraBody: { reasoning_effort: 'none' },
+      supportsTools: true,
+      isDefault: true,
+    },
+  });
+  assert.equal(presetRes.status, 201);
+  const presetView = presetRes.data.preset as JsonObj;
+  assert.equal(presetView.hasApiKey, true);
+  assert.equal(presetView.apiKeyLast4, '9876');
+  assert.equal('apiKey' in presetView, false);
+  const presetId = presetView.id as string;
+
+  // 3項目接続テスト
+  mock.setHandler((body) => {
+    const tools = body.tools as unknown[] | undefined;
+    if (tools && tools.length > 0) {
+      return { toolCalls: [{ id: 'tc1', name: 'ping_tool', args: { note: 'ok' } }] };
+    }
+    const sys = String(((body.messages as JsonObj[])[0] ?? {}).content ?? '');
+    if (sys.includes('判定係')) return { content: '{"check":"none"}' };
+    return { content: '接続確認完了' };
+  });
+  const testRes = await api(baseUrl, '/api/llm/test', {
+    method: 'POST',
+    token: hostToken,
+    body: { presetId },
+  });
+  assert.equal(testRes.status, 200);
+  assert.equal(testRes.data.ok, true);
+
+  // キャラクター作成
+  const charRes = await api(baseUrl, '/api/characters', {
+    method: 'POST',
+    token: plToken,
+    body: {
+      name: '佐倉 遥',
+      abilities: { 身体: 3, 器用: 4, 精神: 4, 五感: 5, 知力: 4, 魅力: 3, 社会: 2, 運勢: 4 },
+      skills: [{ skillId: 'kikimimi', level: 1 }],
+      emotions: { surface: '好奇心', back: '不安', roots: '孤独' },
+    },
+  });
+  assert.equal(charRes.status, 201);
+  const charId = (charRes.data.character as JsonObj).id as string;
+
+  // シナリオ登録
+  const scRes = await api(baseUrl, '/api/scenarios', {
+    method: 'POST',
+    token: hostToken,
+    body: {
+      title: '架空の洋館',
+      summary: '廃洋館を調査する',
+      body: '書斎には古い日記がある。鏡の間に入ると共鳴判定が発生する。',
+      publicHandout: '洋館を調べに来ている。',
+      npcs: [{ id: 'n1', name: '管理人', initial: '管', note: '無口' }],
+      mysteries: [
+        {
+          id: 'm1',
+          name: '鏡の少女',
+          emotion: '孤独',
+          resonanceTable: ['目線1', '目線2', '目線3', '目線4', '目線5', '目線6'],
+        },
+      ],
+    },
+  });
+  assert.equal(scRes.status, 201);
+  const scenarioId = (scRes.data.scenario as JsonObj).id as string;
+
+  // ルーム作成（AI-DL有効）と参加
+  const roomRes = await api(baseUrl, '/api/rooms', {
+    method: 'POST',
+    token: hostToken,
+    body: {
+      title: '検証卓',
+      passphrase: 'pass',
+      scenarioId,
+      aiConfig: { aiDlEnabled: true, dlPresetId: presetId, secretLeakCheck: true },
+    },
+  });
+  assert.equal(roomRes.status, 201);
+  const roomId = roomRes.data.roomId as string;
+
+  await api(baseUrl, `/api/rooms/${roomId}/join`, {
+    method: 'POST',
+    token: plToken,
+    body: { passphrase: 'pass', role: 'pl', characterId: charId, ngTopics: '閉所' },
+  });
+
+  // 秘匿ハンドアウトを準備更新で設定
+  const prepRes = await api(baseUrl, `/api/rooms/${roomId}/prep`, {
+    method: 'PUT',
+    token: hostToken,
+    body: { secretHandouts: { [plId]: '秘密キーワード: 蒼い鍵\n実は過去に訪れた。' } },
+  });
+  assert.equal(prepRes.status, 200);
+
+  const hostWs = new WsClient(`${wsBase}?roomId=${roomId}&token=${hostToken}`);
+  const plWs = new WsClient(`${wsBase}?roomId=${roomId}&token=${plToken}`);
+  await Promise.all([hostWs.open(), plWs.open()]);
+  await Promise.all([hostWs.next(), plWs.next()]);
+
+  // 1) gate 1回目不正JSON -> 2回目 skill -> 判定待ち
+  let gateCalls = 0;
+  mock.setHandler((body) => {
+    const sys = String(((body.messages as JsonObj[])[0] ?? {}).content ?? '');
+    if (sys.includes('判定係')) {
+      gateCalls++;
+      if (gateCalls === 1) return { content: '{"check":"bad"}' };
+      return { content: '{"check":"skill","character":"佐倉 遥","skills":["聞き耳","＊知覚"]}' };
+    }
+    return { content: '{"segments":[{"speaker":"narration","text":"扉の奥から音がした。"}]}' };
+  });
+
+  plWs.send({ type: 'chat', kind: 'action', text: '扉に耳を当てて音を聞きます' });
+  const pendingSnap = await hostWs.next(
+    (m) => m.type === 'snapshot' && ((m.snapshot as JsonObj).pendingChecks as JsonObj[]).length === 1,
+  );
+  assert.equal(gateCalls, 2);
+  const pending = ((pendingSnap.snapshot as JsonObj).pendingChecks as JsonObj[])[0]!;
+  assert.equal(pending.skillId, 'kikimimi');
+
+  // 2) PLがロール -> ツール(note_fact + apply_damage) -> PC代弁除外 + 秘密漏れ確認パネルへ
+  let narPhase = 0;
+  mock.setHandler((body) => {
+    const msgs = body.messages as JsonObj[];
+    const lastRole = String(msgs[msgs.length - 1]?.role ?? '');
+    if (lastRole === 'tool') {
+      return {
+        content: JSON.stringify({
+          segments: [
+            { speaker: 'narration', text: '突風が吹き、蒼い鍵の噂が頭をよぎった。' },
+            { speaker: 'npc:佐倉 遥', text: '「きゃっ！」' },
+          ],
+        }),
+      };
+    }
+    narPhase++;
+    if (narPhase === 1) {
+      return {
+        toolCalls: [
+          { id: 't1', name: 'apply_damage', args: { character: '佐倉 遥', formula: '2', source: '衝撃' } },
+          { id: 't2', name: 'note_fact', args: { text: '扉の奥に風がある' } },
+        ],
+      };
+    }
+    return {
+      content: JSON.stringify({
+        segments: [{ speaker: 'narration', text: 'やり直し後の静かな描写。' }],
+      }),
+    };
+  });
+
+  plWs.send({ type: 'roll_check', checkId: pending.checkId });
+  const approvalSnap = await hostWs.next(
+    (m) => m.type === 'snapshot' && (m.snapshot as JsonObj).pendingApproval !== null,
+  );
+  const approval = (approvalSnap.snapshot as JsonObj).pendingApproval as JsonObj;
+  assert.ok((approval.matchedTerms as string[]).includes('蒼い鍵'));
+  // PCの代弁が除外された通知が届いていること
+  const hostEvents = (approvalSnap.snapshot as JsonObj).events as JsonObj[];
+  assert.ok(hostEvents.some((e) => e.type === 'host_notice' && String((e.payload as JsonObj).message).includes('除外')));
+  assert.ok(hostEvents.some((e) => e.type === 'stat_adjusted'));
+
+  // 3) 承認して公開
+  hostWs.send({ type: 'approve_pending_narration' });
+  const approvedSnap = await plWs.next(
+    (m) => m.type === 'snapshot' && ((m.snapshot as JsonObj).events as JsonObj[]).some((e) => e.type === 'dl_narration'),
+  );
+  const narEv = ((approvedSnap.snapshot as JsonObj).events as JsonObj[]).find((e) => e.type === 'dl_narration')!;
+
+  // 4) 書き換え（元イベントは残し、編集後テキストが配信される）
+  hostWs.send({
+    type: 'edit_narration',
+    targetEventId: narEv.id,
+    segments: [{ speaker: 'narration', text: 'ホストが手直しした描写。' }],
+  });
+  const editedSnap = await plWs.next(
+    (m) =>
+      m.type === 'snapshot' &&
+      JSON.stringify((m.snapshot as JsonObj).events).includes('ホストが手直しした描写。'),
+  );
+  assert.ok(editedSnap);
+
+  // 5) 作り直し（判定結果は残し、同ターンのツール効果を取り消す）
+  hostWs.send({ type: 'regenerate_narration', directive: 'もっと穏やかに' });
+  const regenSnap = await plWs.next(
+    (m) =>
+      m.type === 'snapshot' &&
+      JSON.stringify((m.snapshot as JsonObj).events).includes('やり直し後の静かな描写。'),
+  );
+  const regenEvents = (regenSnap.snapshot as JsonObj).events as JsonObj[];
+  assert.ok(regenEvents.some((e) => e.type === 'check_rolled'));
+  assert.equal(regenEvents.some((e) => e.type === 'stat_adjusted'), false);
+
+  // 6) ストップボタンで無記名イベント＋和らげた言い直し
+  mock.setHandler(() => ({
+    content: '{"segments":[{"speaker":"narration","text":"穏やかな光が部屋を満たした。"}]}',
+  }));
+  plWs.send({ type: 'stop_signal' });
+  const softenedSnap = await plWs.next(
+    (m) =>
+      m.type === 'snapshot' &&
+      JSON.stringify((m.snapshot as JsonObj).events).includes('穏やかな光が部屋を満たした。'),
+  );
+  const stopEv = ((softenedSnap.snapshot as JsonObj).events as JsonObj[]).find((e) => e.type === 'stop_signal')!;
+  assert.equal(JSON.stringify(stopEv).includes('Aさん'), false);
+
+  // 7) 記憶の手動要約（fact は残ること）
+  mock.setHandler(() => ({ content: '・書斎で扉の音を調べた\n・穏やかな光が差した' }));
+  const sumRes = await api(baseUrl, `/api/rooms/${roomId}/memory/summarize`, {
+    method: 'POST',
+    token: hostToken,
+  });
+  assert.equal(sumRes.status, 200);
+  const memList = sumRes.data.memory as JsonObj[];
+  assert.ok(memList.some((m) => m.kind === 'summary'));
+  assert.ok(memList.some((m) => m.kind === 'fact' && m.content === '扉の奥に風がある'));
+
+  hostWs.close();
+  plWs.close();
+});
+
+test('AI-DL E2E: RP以外は送信直後にAI-DLへ渡り、RPは渡らない', async (t) => {
+  const mock = await startMockLlm();
+  const dir = mkdtempSync(join(tmpdir(), 'emoklore-ai-chat-'));
+  const app = createAppServer({ dbPath: join(dir, 'test.sqlite'), uploadsDir: join(dir, 'uploads') });
+  await new Promise<void>((res) => app.server.listen(0, '127.0.0.1', () => res()));
+  const port = (app.server.address() as AddressInfo).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const wsBase = `ws://127.0.0.1:${port}/ws`;
+
+  t.after(async () => {
+    await app.close();
+    await new Promise<void>((res) => mock.server.close(() => res()));
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const hostReg = await api(baseUrl, '/api/players', { method: 'POST', body: { displayName: 'ホスト' } });
+  const pl1Reg = await api(baseUrl, '/api/players', { method: 'POST', body: { displayName: 'Aさん' } });
+  const pl2Reg = await api(baseUrl, '/api/players', { method: 'POST', body: { displayName: 'Bさん' } });
+  const hostToken = hostReg.data.token as string;
+  const pl1Token = pl1Reg.data.token as string;
+  const pl2Token = pl2Reg.data.token as string;
+
+  const presetRes = await api(baseUrl, '/api/llm/presets', {
+    method: 'POST',
+    token: hostToken,
+    body: { name: 'MockLLM', baseUrl: mock.url, model: 'mock-model', supportsTools: false, isDefault: true },
+  });
+  const presetId = (presetRes.data.preset as JsonObj).id as string;
+
+  const mkChar = async (token: string, name: string) => {
+    const res = await api(baseUrl, '/api/characters', {
+      method: 'POST',
+      token,
+      body: {
+        name,
+        abilities: { 身体: 3, 器用: 4, 精神: 4, 五感: 5, 知力: 4, 魅力: 3, 社会: 2, 運勢: 4 },
+        skills: [{ skillId: 'kikimimi', level: 1 }],
+        emotions: { surface: '好奇心', back: '不安', roots: '孤独' },
+      },
+    });
+    return (res.data.character as JsonObj).id as string;
+  };
+  const char1 = await mkChar(pl1Token, '佐倉 遥');
+  const char2 = await mkChar(pl2Token, '黒田 誠');
+
+  const roomRes = await api(baseUrl, '/api/rooms', {
+    method: 'POST',
+    token: hostToken,
+    body: {
+      title: 'チャット検証卓',
+      passphrase: 'pass',
+      aiConfig: { aiDlEnabled: true, dlPresetId: presetId, secretLeakCheck: false },
+    },
+  });
+  const roomId = roomRes.data.roomId as string;
+  await api(baseUrl, `/api/rooms/${roomId}/join`, { method: 'POST', token: pl1Token, body: { passphrase: 'pass', role: 'pl', characterId: char1 } });
+  await api(baseUrl, `/api/rooms/${roomId}/join`, { method: 'POST', token: pl2Token, body: { passphrase: 'pass', role: 'pl', characterId: char2 } });
+
+  const hostWs = new WsClient(`${wsBase}?roomId=${roomId}&token=${hostToken}`);
+  const pl1Ws = new WsClient(`${wsBase}?roomId=${roomId}&token=${pl1Token}`);
+  const pl2Ws = new WsClient(`${wsBase}?roomId=${roomId}&token=${pl2Token}`);
+  await Promise.all([hostWs.open(), pl1Ws.open(), pl2Ws.open()]);
+  await Promise.all([hostWs.next(), pl1Ws.next(), pl2Ws.next()]);
+
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const hasText = (m: JsonObj, text: string) => m.type === 'snapshot' && JSON.stringify((m.snapshot as JsonObj).events).includes(text);
+
+  mock.setHandler((body) => {
+    const msgs = body.messages as JsonObj[];
+    const sys = String((msgs[0] ?? {}).content ?? '');
+    const user = String((msgs[msgs.length - 1] ?? {}).content ?? '');
+    if (sys.includes('判定係')) return { content: '{"check":"none"}' };
+    if (user.includes('個別返信')) return { content: '{"segments":[{"speaker":"narration","text":"ひみつの返答です。"}]}' };
+    if (user.includes('ルール質問への回答')) return { content: '{"segments":[{"speaker":"narration","text":"ルール回答です。"}]}' };
+    return { content: '{"segments":[{"speaker":"narration","text":"行動への描写です。"}]}' };
+  });
+
+  // RPはAIに渡らない
+  const before = mock.requests.length;
+  pl1Ws.send({ type: 'chat', kind: 'rp', text: '「こんにちは」' });
+  await hostWs.next((m) => hasText(m, 'こんにちは'));
+  await sleep(300);
+  assert.equal(mock.requests.length, before);
+
+  // 2人中1人の行動宣言でも即座にAI-DLへ渡る
+  pl1Ws.send({ type: 'chat', kind: 'action', text: '扉を調べます' });
+  await pl2Ws.next((m) => hasText(m, '行動への描写です。'));
+  assert.ok(mock.requests.length > before);
+
+  // 秘密メッセージは送信元PLとホストだけに返る
+  pl1Ws.send({ type: 'chat', kind: 'secret_to_dl', text: '実は鍵を持っています' });
+  const secretSnap = await pl1Ws.next((m) => hasText(m, 'ひみつの返答です。'));
+  const secretEv = ((secretSnap.snapshot as JsonObj).events as JsonObj[]).find((e) => e.type === 'dl_secret')!;
+  assert.equal(secretEv.visibleTo, (pl1Reg.data.player as JsonObj).id);
+  await hostWs.next((m) => hasText(m, 'ひみつの返答です。'));
+  await sleep(200);
+  assert.equal(pl2Ws.queue.some((m) => JSON.stringify(m).includes('ひみつの返答です。')), false);
+
+  // ルール質問は判定待ち中でも回答され、isRuleAnswer が付く
+  hostWs.send({ type: 'request_check', kind: 'skill', targetPlayerId: (pl1Reg.data.player as JsonObj).id, skillId: 'kikimimi', reason: '確認' });
+  await pl1Ws.next((m) => m.type === 'snapshot' && ((m.snapshot as JsonObj).pendingChecks as JsonObj[]).length === 1);
+  pl2Ws.send({ type: 'chat', kind: 'rule_question', text: '判定値の計算方法は？' });
+  const ruleSnap = await pl2Ws.next((m) => hasText(m, 'ルール回答です。'));
+  const ruleEv = ((ruleSnap.snapshot as JsonObj).events as JsonObj[]).find(
+    (e) => e.type === 'dl_narration' && (e.payload as JsonObj).isRuleAnswer === true,
+  );
+  assert.ok(ruleEv);
+
+  hostWs.close();
+  pl1Ws.close();
+  pl2Ws.close();
+});

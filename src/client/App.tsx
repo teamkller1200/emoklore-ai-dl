@@ -3,9 +3,11 @@ import {
   api,
   clearStoredToken,
   getStoredToken,
+  type LlmPresetView,
   type PlayerInfo,
   type RoomSummary,
   type SavedCharacter,
+  type ScenarioSummaryItem,
 } from './api.ts';
 import { CharacterWizard } from './views/CharacterWizard.tsx';
 import { LobbyView } from './views/LobbyView.tsx';
@@ -20,15 +22,24 @@ export function App() {
   const [player, setPlayer] = useState<PlayerInfo | null>(null);
   const [rooms, setRooms] = useState<RoomSummary[]>([]);
   const [characters, setCharacters] = useState<SavedCharacter[]>([]);
+  const [presets, setPresets] = useState<LlmPresetView[]>([]);
+  const [scenarios, setScenarios] = useState<ScenarioSummaryItem[]>([]);
   const [view, setView] = useState<ViewState>({ kind: 'lobby' });
   const [booting, setBooting] = useState(true);
 
   const initialRoomId = new URLSearchParams(location.search).get('room') ?? '';
 
   const refresh = useCallback(async () => {
-    const [r, c] = await Promise.all([api.listRooms(), api.listCharacters()]);
+    const [r, c, p, s] = await Promise.all([
+      api.listRooms(),
+      api.listCharacters(),
+      api.listLlmPresets(),
+      api.listScenarios(),
+    ]);
     setRooms(r.rooms);
     setCharacters(c.characters);
+    setPresets(p.presets);
+    setScenarios(s.scenarios);
   }, []);
 
   useEffect(() => {
@@ -87,6 +98,8 @@ export function App() {
       player={player}
       rooms={rooms}
       characters={characters}
+      presets={presets}
+      scenarios={scenarios}
       initialRoomId={initialRoomId}
       onAuthenticated={(p) => {
         setPlayer(p);

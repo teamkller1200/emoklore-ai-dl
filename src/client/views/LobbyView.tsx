@@ -4,16 +4,22 @@ import {
   api,
   clearStoredToken,
   setStoredToken,
+  type LlmPresetView,
   type PlayerInfo,
   type RoomSummary,
   type SavedCharacter,
   type ScenarioNpc,
+  type ScenarioSummaryItem,
 } from '../api.ts';
+import { LlmSettingsView } from './LlmSettingsView.tsx';
+import { ScenarioManager } from './ScenarioManager.tsx';
 
 interface LobbyViewProps {
   player: PlayerInfo | null;
   rooms: RoomSummary[];
   characters: SavedCharacter[];
+  presets: LlmPresetView[];
+  scenarios: ScenarioSummaryItem[];
   initialRoomId: string;
   onAuthenticated: (player: PlayerInfo) => void;
   onRefresh: () => Promise<void>;
@@ -27,7 +33,7 @@ function emotionCategory(name: string): string {
 }
 
 export function LobbyView(props: LobbyViewProps) {
-  const [tab, setTab] = useState<'rooms' | 'characters'>('rooms');
+  const [tab, setTab] = useState<'rooms' | 'characters' | 'scenarios' | 'llm'>('rooms');
   const [displayName, setDisplayName] = useState('');
   const [handoverCode, setHandoverCode] = useState('');
   const [error, setError] = useState('');
@@ -38,6 +44,9 @@ export function LobbyView(props: LobbyViewProps) {
   const [sceneTitle, setSceneTitle] = useState('導入');
   const [createPass, setCreatePass] = useState('');
   const [quickstart, setQuickstart] = useState(false);
+  const [selectedScenarioId, setSelectedScenarioId] = useState('');
+  const [aiDlEnabled, setAiDlEnabled] = useState(true);
+  const [dlPresetId, setDlPresetId] = useState('');
   const [publicHandout, setPublicHandout] = useState('');
   const [hostCharId, setHostCharId] = useState('');
   const [npcsText, setNpcsText] = useState('管理人・佐伯');
@@ -90,9 +99,14 @@ export function LobbyView(props: LobbyViewProps) {
         sceneTitle: sceneTitle.trim() || '導入',
         passphrase: createPass,
         quickstart,
-        publicHandout,
-        npcs,
+        ...(selectedScenarioId
+          ? { scenarioId: selectedScenarioId }
+          : { publicHandout, npcs }),
         characterId: hostCharId || null,
+        aiConfig: {
+          aiDlEnabled,
+          dlPresetId: dlPresetId || null,
+        },
       });
       await props.onRefresh();
       props.onOpenRoom(res.roomId);
@@ -249,6 +263,20 @@ export function LobbyView(props: LobbyViewProps) {
               共鳴者一覧（{props.characters.length}）
             </button>
             <button
+              className={`group-tab ${tab === 'scenarios' ? 'active' : ''}`}
+              type="button"
+              onClick={() => setTab('scenarios')}
+            >
+              シナリオ（{props.scenarios.length}）
+            </button>
+            <button
+              className={`group-tab ${tab === 'llm' ? 'active' : ''}`}
+              type="button"
+              onClick={() => setTab('llm')}
+            >
+              LLM設定
+            </button>
+            <button
               className="btn"
               type="button"
               onClick={() => {
@@ -349,13 +377,41 @@ export function LobbyView(props: LobbyViewProps) {
                 <input className="input" type="password" value={createPass} onChange={(e) => setCreatePass(e.target.value)} required />
               </label>
               <label className="label">
-                登場NPC（1行に1人）
-                <textarea className="textarea" value={npcsText} onChange={(e) => setNpcsText(e.target.value)} />
+                保存済みシナリオ（任意）
+                <select className="select" value={selectedScenarioId} onChange={(e) => setSelectedScenarioId(e.target.value)}>
+                  <option value="">（この場で簡易作成）</option>
+                  {props.scenarios.map((s) => (
+                    <option key={s.id} value={s.id}>{s.title}</option>
+                  ))}
+                </select>
               </label>
-              <label className="label">
-                全員用ハンドアウト（任意）
-                <textarea className="textarea" value={publicHandout} onChange={(e) => setPublicHandout(e.target.value)} />
+              {!selectedScenarioId && (
+                <>
+                  <label className="label">
+                    登場NPC（1行に1人）
+                    <textarea className="textarea" value={npcsText} onChange={(e) => setNpcsText(e.target.value)} />
+                  </label>
+                  <label className="label">
+                    全員用ハンドアウト（任意）
+                    <textarea className="textarea" value={publicHandout} onChange={(e) => setPublicHandout(e.target.value)} />
+                  </label>
+                </>
+              )}
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 14, color: 'var(--gold)' }}>
+                <input type="checkbox" checked={aiDlEnabled} onChange={(e) => setAiDlEnabled(e.target.checked)} />
+                AI-DLを有効にする
               </label>
+              {aiDlEnabled && (
+                <label className="label">
+                  使用するLLMプリセット
+                  <select className="select" value={dlPresetId} onChange={(e) => setDlPresetId(e.target.value)}>
+                    <option value="">（既定のプリセット）</option>
+                    {props.presets.map((p) => (
+                      <option key={p.id} value={p.id}>{p.name}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
               <label className="label">
                 ホストがPLを兼ねる場合の共鳴者（任意）
                 <select className="select" value={hostCharId} onChange={(e) => setHostCharId(e.target.value)}>
@@ -372,6 +428,10 @@ export function LobbyView(props: LobbyViewProps) {
               <button className="btn btn-gold" type="submit">ルームを作成</button>
             </form>
           </div>
+        ) : tab === 'scenarios' ? (
+          <ScenarioManager scenarios={props.scenarios} onChanged={props.onRefresh} />
+        ) : tab === 'llm' ? (
+          <LlmSettingsView presets={props.presets} onChanged={props.onRefresh} />
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>

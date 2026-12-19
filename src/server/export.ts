@@ -1,5 +1,6 @@
 import type { CheckResult } from '../rules/index.ts';
-import type { NarrationSegment, SessionEventRecord } from './events.ts';
+import { stripTtsTags } from './ai/parser.ts';
+import { applyNarrationEdits, type NarrationSegment, type SessionEventRecord } from './events.ts';
 
 function escapeHtml(text: string): string {
   return text
@@ -28,8 +29,8 @@ function formatEventEntries(ev: SessionEventRecord): FormattedEntry[] {
     const segs = Array.isArray(p.segments) ? (p.segments as NarrationSegment[]) : [];
     return segs.map((s) => ({
       text: s.speaker === 'narration'
-        ? `DL: ${s.text}`
-        : `${s.speaker.replace(/^npc:/, '')}: ${s.text}`,
+        ? `DL: ${stripTtsTags(s.text)}`
+        : `${s.speaker.replace(/^npc:/, '')}: ${stripTtsTags(s.text)}`,
     }));
   }
   if (ev.type === 'dl_secret') {
@@ -56,11 +57,27 @@ function formatEventEntries(ev: SessionEventRecord): FormattedEntry[] {
   }
   if (ev.type === 'check_rolled') {
     const r = p.result as CheckResult | undefined;
-    const label = p.kind === 'resonance' ? `共鳴判定［${String(p.emotion ?? '')}］` : `〈${String(p.skillName ?? '')}〉`;
     const proxy = p.isProxy ? '（ホスト代理）' : '';
+    if (p.kind === 'possession') {
+      return [{
+        text: `憑依判定 ${String(p.characterName ?? '')} ［${String(p.emotion ?? '')}］${proxy}: ${r?.numDice ?? 0}DM<=${r?.threshold ?? 0} [${(r?.dice ?? []).join(', ')}] -> 成功数${r?.successes ?? 0} ${r?.outcomeLabel ?? ''} 共鳴Lv${String(p.previousResonanceLevel ?? '')}->${String(p.newResonanceLevel ?? '')}`,
+      }];
+    }
+    if (p.kind === 'opposed') {
+      return [{
+        text: `対抗判定 ${String(p.characterName ?? '')} 〈${String(p.skillName ?? '')}〉${proxy}: ${r?.numDice ?? 0}DM<=${r?.threshold ?? 0} [${(r?.dice ?? []).join(', ')}] -> 成功数${r?.successes ?? 0} ${r?.outcomeLabel ?? ''}${p.opposedOutcome ? ` / ${String(p.opposedOutcome)}` : ''}`,
+      }];
+    }
+    const label = p.kind === 'resonance' ? `共鳴判定［${String(p.emotion ?? '')}］` : `〈${String(p.skillName ?? '')}〉`;
+    const howling = p.howling
+      ? ` / ハウリング 1D6=${String(p.howlingRoll ?? '')}${p.howlingText ? `「${String(p.howlingText)}」` : ''}`
+      : '';
     return [{
-      text: `判定 ${String(p.characterName ?? '')} ${label}${proxy}: ${r?.numDice ?? 0}DM<=${r?.threshold ?? 0} [${(r?.dice ?? []).join(', ')}] -> 成功数${r?.successes ?? 0} ${r?.outcomeLabel ?? ''}`,
+      text: `判定 ${String(p.characterName ?? '')} ${label}${proxy}: ${r?.numDice ?? 0}DM<=${r?.threshold ?? 0} [${(r?.dice ?? []).join(', ')}] -> 成功数${r?.successes ?? 0} ${r?.outcomeLabel ?? ''}${howling}`,
     }];
+  }
+  if (ev.type === 'handout_revealed') {
+    return [{ text: `[情報公開] ${String(p.title ?? p.id ?? '')}: ${String(p.text ?? '')}` }];
   }
   if (ev.type === 'stat_adjusted') {
     return [{
@@ -82,7 +99,8 @@ export function exportSessionLog(
   format: 'txt' | 'html',
   includeSecrets: boolean,
 ): string {
-  const filtered = includeSecrets ? events : events.filter((ev) => ev.visibleTo === null);
+  const edited = applyNarrationEdits(events);
+  const filtered = includeSecrets ? edited : edited.filter((ev) => ev.visibleTo === null);
   const entries = filtered.flatMap((ev) => formatEventEntries(ev));
 
   if (format === 'txt') {
