@@ -437,7 +437,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
 
   aiEngine = new AiDlEngine(db, (sid) => broadcastSnapshot(sid));
 
-  // RP以外の発言は送信直後にAI-DLへ渡す（RPはログに追記するだけ）
+  // チャットは送信直後にAI-DLへ渡す
   const maybeStartAiOnChat = (
     sessionId: string,
     kind: 'action' | 'secret_to_dl' | 'rule_question',
@@ -527,7 +527,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
         const kind = msg.kind;
         const text = typeof msg.text === 'string' ? msg.text.trim() : '';
         if (!text) throw new Error('メッセージが空です');
-        if (kind !== 'rp' && kind !== 'action' && kind !== 'secret_to_dl' && kind !== 'rule_question') {
+        if (kind !== 'action' && kind !== 'secret_to_dl' && kind !== 'rule_question') {
           throw new Error('発言の種類が不正です');
         }
         const visibleTo = kind === 'secret_to_dl' ? meta.playerId : null;
@@ -546,14 +546,12 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
           visibleTo,
         );
         broadcastSnapshot(meta.roomId);
-        if (kind !== 'rp') {
-          maybeStartAiOnChat(meta.roomId, kind, {
-            playerId: meta.playerId,
-            playerName,
-            characterName: ownChar?.name ?? null,
-            text,
-          });
-        }
+        maybeStartAiOnChat(meta.roomId, kind, {
+          playerId: meta.playerId,
+          playerName,
+          characterName: ownChar?.name ?? null,
+          text,
+        });
         return;
       }
 

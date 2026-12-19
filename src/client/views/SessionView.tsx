@@ -37,17 +37,12 @@ interface SessionViewProps {
 const MEMBER_COLORS = ['#e5b45a', '#6fb3d9', '#8fcf8a', '#d98be0', '#f0a04b'];
 const ALL_CONDITIONS: Condition[] = ['気絶', '失神', '心肺停止', '死亡', '逸脱', '憑依'];
 
-type ChatKind = 'rp' | 'action' | 'secret_to_dl' | 'rule_question';
+type ChatKind = 'action' | 'secret_to_dl' | 'rule_question';
 
 const CHAT_KIND_META: Record<
   ChatKind,
   { label: string; colorVar: string; placeholder: (name?: string) => string }
 > = {
-  rp: {
-    label: 'RP',
-    colorVar: 'var(--msg-rp)',
-    placeholder: (name) => (name ? `${name}のセリフや描写を書く` : 'RPを書く'),
-  },
   action: {
     label: '行動宣言',
     colorVar: 'var(--msg-action)',
@@ -67,7 +62,7 @@ const CHAT_KIND_META: Record<
 
 function normalizeChatKind(value: unknown): ChatKind {
   if (value === 'action' || value === 'secret_to_dl' || value === 'rule_question') return value;
-  return 'rp';
+  return 'action';
 }
 
 function emotionCategory(name: string): string {
@@ -815,7 +810,6 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                   value={msgKind}
                   onChange={(e) => setMsgKind(normalizeChatKind(e.target.value))}
                 >
-                  <option value="rp" style={{ color: CHAT_KIND_META.rp.colorVar }}>RP</option>
                   <option value="action" style={{ color: CHAT_KIND_META.action.colorVar }}>行動宣言</option>
                   <option value="secret_to_dl" style={{ color: CHAT_KIND_META.secret_to_dl.colorVar }}>DLへ秘密</option>
                   <option value="rule_question" style={{ color: CHAT_KIND_META.rule_question.colorVar }}>ルール質問</option>
@@ -835,7 +829,7 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                   {snapshot.aiStatus.busy
                     ? 'AI-DLが生成中です。終わるまでメッセージを送れません。'
                     : snapshot.aiConfig.aiDlEnabled
-                    ? 'RP以外（行動宣言・DLへ秘密・ルール質問）を送るとAI-DLへ渡ります（ボイスチャットの会話は届きません）'
+                    ? '送ったメッセージはAI-DLへ渡ります（ボイスチャットの会話は届きません）'
                     : `行動宣言 ${snapshot.declarationCount}/${snapshot.declarationTargetCount}人 ／ 全員そろうとDLへ進みます（ボイスチャットの会話は届きません）`}
                 </div>
               </>

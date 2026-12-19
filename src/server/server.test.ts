@@ -277,7 +277,7 @@ test('HTTP + WebSocket + SQLite 結合テスト', async (t) => {
   await Promise.all([hostWs.next(), pl1Ws.next(), pl2Ws.next(), specWs.next()]);
 
   // 観戦者の発言は拒否
-  specWs.send({ type: 'chat', kind: 'rp', text: '割り込み' });
+  specWs.send({ type: 'chat', kind: 'action', text: '割り込み' });
   const specErr = await specWs.next((m) => m.type === 'error');
   assert.match(String(specErr.message), /観戦者/);
 

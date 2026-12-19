@@ -408,7 +408,7 @@ test('AI-DL E2E: プリセット・接続テスト・gate再試行・ツール�
   plWs.close();
 });
 
-test('AI-DL E2E: RP以外は送信直後にAI-DLへ渡り、RPは渡らない', async (t) => {
+test('AI-DL E2E: チャット送信でAI-DLへ渡り、生成中は受け付けない', async (t) => {
   const mock = await startMockLlm();
   const dir = mkdtempSync(join(tmpdir(), 'emoklore-ai-chat-'));
   const app = createAppServer({ dbPath: join(dir, 'test.sqlite'), uploadsDir: join(dir, 'uploads') });
@@ -493,11 +493,12 @@ test('AI-DL E2E: RP以外は送信直後にAI-DLへ渡り、RPは渡らない', 
     return { content: '{"segments":[{"speaker":"narration","text":"行動への描写です。"}]}' };
   });
 
-  // RPはAIに渡らない
+  // 廃止したRP種別は拒否される
   const before = mock.requests.length;
   pl1Ws.send({ type: 'chat', kind: 'rp', text: '「こんにちは」' });
-  await hostWs.next((m) => hasText(m, 'こんにちは'));
-  await sleep(300);
+  const rpErr = await pl1Ws.next((m) => m.type === 'error');
+  assert.match(String(rpErr.message), /種類/);
+  await sleep(200);
   assert.equal(mock.requests.length, before);
 
   // 2人中1人の行動宣言でも即座にAI-DLへ渡る
@@ -518,7 +519,7 @@ test('AI-DL E2E: RP以外は送信直後にAI-DLへ渡り、RPは渡らない', 
   });
   pl1Ws.send({ type: 'chat', kind: 'action', text: '遅い描写' });
   await hostWs.next((m) => m.type === 'snapshot' && ((m.snapshot as JsonObj).aiStatus as JsonObj).busy === true);
-  pl2Ws.send({ type: 'chat', kind: 'rp', text: '生成中のRP' });
+  pl2Ws.send({ type: 'chat', kind: 'action', text: '生成中のRP' });
   const busyErr = await pl2Ws.next((m) => m.type === 'error');
   assert.match(String(busyErr.message), /生成中/);
   release();

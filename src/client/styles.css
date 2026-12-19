@@ -16,7 +16,6 @@
   --lilac: #d98be0;
   --sky: #6fb3d9;
   --green: #8fcf8a;
-  --msg-rp: #ededed;
   --msg-action: #f3ce84;
   --msg-rule-question: #9cd0ee;
   --msg-secret: #e2b6f5;
@@ -369,15 +368,6 @@ textarea:focus-visible {
   margin-top: 2px;
 }
 
-.chat-kind-rp {
-  color: var(--msg-rp);
-}
-
-.chat-kind-tag.chat-kind-rp {
-  color: var(--text-sub);
-  border-color: var(--border-strong);
-}
-
 .chat-kind-action {
   color: var(--msg-action);
 }
@@ -563,11 +553,6 @@ textarea:focus-visible {
   padding: 14px 24px;
   border-top: 1px solid var(--border);
   background: var(--surface-side);
-}
-
-.composer-kind-rp {
-  color: var(--msg-rp);
-  border-color: var(--border-strong);
 }
 
 .composer-kind-action {
