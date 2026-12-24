@@ -8,8 +8,7 @@ import {
   type PlayerInfo,
   type RoomSummary,
   type SavedCharacter,
-  type ScenarioNpc,
-  type ScenarioSummaryItem,
+  type ScenarioCatalogItem,
 } from '../api.ts';
 import { LlmSettingsView } from './LlmSettingsView.tsx';
 import { ScenarioManager } from './ScenarioManager.tsx';
@@ -19,7 +18,7 @@ interface LobbyViewProps {
   rooms: RoomSummary[];
   characters: SavedCharacter[];
   presets: LlmPresetView[];
-  scenarios: ScenarioSummaryItem[];
+  scenarios: ScenarioCatalogItem[];
   initialRoomId: string;
   onAuthenticated: (player: PlayerInfo) => void;
   onRefresh: () => Promise<void>;
@@ -48,9 +47,7 @@ export function LobbyView(props: LobbyViewProps) {
   const [selectedScenarioId, setSelectedScenarioId] = useState('');
   const [aiDlEnabled, setAiDlEnabled] = useState(true);
   const [dlPresetId, setDlPresetId] = useState('');
-  const [publicHandout, setPublicHandout] = useState('');
   const [hostCharId, setHostCharId] = useState('');
-  const [npcsText, setNpcsText] = useState('管理人・佐伯');
 
   // ルーム参加
   const [joinRoomId, setJoinRoomId] = useState(props.initialRoomId);
@@ -89,20 +86,17 @@ export function LobbyView(props: LobbyViewProps) {
   const handleCreateRoom = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    if (!selectedScenarioId) {
+      setError('使用するシナリオを選択してください');
+      return;
+    }
     try {
-      const npcs: ScenarioNpc[] = npcsText
-        .split('\n')
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .map((name, i) => ({ id: `npc_${i + 1}`, name, initial: name.slice(0, 1) }));
       const res = await api.createRoom({
         title: roomTitle.trim(),
         sceneTitle: sceneTitle.trim() || '導入',
         passphrase: createPass,
         quickstart,
-        ...(selectedScenarioId
-          ? { scenarioId: selectedScenarioId }
-          : { publicHandout, npcs }),
+        scenarioId: selectedScenarioId,
         characterId: hostCharId || null,
         aiConfig: {
           aiDlEnabled,
@@ -414,25 +408,23 @@ export function LobbyView(props: LobbyViewProps) {
                 <input className="input" type="password" value={createPass} onChange={(e) => setCreatePass(e.target.value)} required />
               </label>
               <label className="label">
-                保存済みシナリオ（任意）
-                <select className="select" value={selectedScenarioId} onChange={(e) => setSelectedScenarioId(e.target.value)}>
-                  <option value="">（この場で簡易作成）</option>
+                使用するシナリオ
+                <select
+                  className="select"
+                  value={selectedScenarioId}
+                  onChange={(e) => setSelectedScenarioId(e.target.value)}
+                  required
+                >
+                  <option value="">選択してください</option>
                   {props.scenarios.map((s) => (
                     <option key={s.id} value={s.id}>{s.title}</option>
                   ))}
                 </select>
               </label>
-              {!selectedScenarioId && (
-                <>
-                  <label className="label">
-                    登場NPC（1行に1人）
-                    <textarea className="textarea" value={npcsText} onChange={(e) => setNpcsText(e.target.value)} />
-                  </label>
-                  <label className="label">
-                    全員用ハンドアウト（任意）
-                    <textarea className="textarea" value={publicHandout} onChange={(e) => setPublicHandout(e.target.value)} />
-                  </label>
-                </>
+              {props.scenarios.length === 0 && (
+                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  変換済みシナリオがありません。先に変換パイプラインで追加してください。
+                </div>
               )}
               <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 14, color: 'var(--gold)' }}>
                 <input type="checkbox" checked={aiDlEnabled} onChange={(e) => setAiDlEnabled(e.target.checked)} />
@@ -466,7 +458,7 @@ export function LobbyView(props: LobbyViewProps) {
             </form>
           </div>
         ) : tab === 'scenarios' ? (
-          <ScenarioManager scenarios={props.scenarios} onChanged={props.onRefresh} />
+          <ScenarioManager scenarios={props.scenarios} />
         ) : tab === 'llm' ? (
           <LlmSettingsView presets={props.presets} onChanged={props.onRefresh} />
         ) : (

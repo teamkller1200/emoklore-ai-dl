@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { extname, join, resolve, sep } from 'node:path';
+import { dirname, extname, join, resolve, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
@@ -32,7 +32,6 @@ import type {
 import { testLlmConnection } from './ai/client.ts';
 import { AiDlEngine } from './ai/engine.ts';
 import { deleteMemory, listMemories, summarizeMemory, upsertMemory, type MemoryKind } from './ai/memory.ts';
-import { draftScenarioFromText } from './ai/scenario-draft.ts';
 import {
   DEFAULT_SESSION_AI_CONFIG,
   buildRuntimeConfigFromInput,
@@ -67,6 +66,7 @@ import {
   type NarrationSegment,
 } from './events.ts';
 import { exportSessionLog } from './export.ts';
+import { loadScenarioCatalog, toScenarioCatalogItem } from './scenario-catalog.ts';
 
 interface PlayerRow {
   id: string;
@@ -161,6 +161,7 @@ export interface AppServerOptions {
   dbPath: string;
   uploadsDir: string;
   staticDir?: string;
+  scenarioCatalogDir?: string;
 }
 
 export interface AppServerHandle {
@@ -282,6 +283,7 @@ function serializeScenario(row: ScenarioRow) {
 
 export function createAppServer(options: AppServerOptions): AppServerHandle {
   const db = openDatabase(options.dbPath);
+  const scenarioCatalogDir = options.scenarioCatalogDir ?? join(dirname(options.dbPath), 'scenarios');
   ensureDefaultPreset(db);
   const wss = new WebSocketServer({ noServer: true });
   const wsClients = new Map<WebSocket, SocketClientMeta>();
@@ -1338,127 +1340,11 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
           return;
         }
 
-        // シナリオ本文から登録用の項目をLLMで作る（保存はしない）
-        if (method === 'POST' && path === '/api/scenarios/draft') {
-          const body = await readJsonBody(req);
-          const text = typeof body.text === 'string' ? body.text : '';
-          if (!text.trim()) {
-            sendJson(res, 400, { error: 'シナリオ本文が空です' });
-            return;
-          }
-          const runtime = resolvePresetForPurpose(db, DEFAULT_SESSION_AI_CONFIG, 'draft');
-          const fallbackTitle = typeof body.fallbackTitle === 'string' ? body.fallbackTitle : '無題のシナリオ';
-          try {
-            sendJson(res, 200, { draft: await draftScenarioFromText(runtime, text, fallbackTitle) });
-          } catch (err) {
-            sendJson(res, 502, { error: err instanceof Error ? err.message : 'LLMでの下書き作成に失敗しました' });
-          }
-          return;
-        }
-
-        // シナリオ管理（owner_id が一致するか未設定のシナリオのみ返す）
+        // 変換済みカタログのメタデータだけを返す（本文と秘匿ハンドアウトは含めない）
         if (method === 'GET' && path === '/api/scenarios') {
-          const rows = db
-            .prepare('SELECT * FROM scenarios WHERE owner_id = ? ORDER BY COALESCE(updated_at, created_at) DESC')
-            .all(player.id) as unknown as ScenarioRow[];
-          sendJson(res, 200, { scenarios: rows.map(serializeScenario) });
+          const entries = loadScenarioCatalog(scenarioCatalogDir);
+          sendJson(res, 200, { scenarios: entries.map(toScenarioCatalogItem) });
           return;
-        }
-        if (method === 'POST' && path === '/api/scenarios') {
-          const body = await readJsonBody(req);
-          const title = typeof body.title === 'string' ? body.title.trim() : '';
-          if (!title) {
-            sendJson(res, 400, { error: 'シナリオタイトルを入力してください' });
-            return;
-          }
-          const id = generateId();
-          const now = new Date().toISOString();
-          const handouts: SessionHandouts = {
-            public: typeof body.publicHandout === 'string' ? body.publicHandout : '',
-            secrets:
-              body.secretHandouts && typeof body.secretHandouts === 'object'
-                ? (body.secretHandouts as Record<string, string>)
-                : {},
-          };
-          db.prepare(
-            `INSERT INTO scenarios (id, title, body, summary, handouts_json, mysteries_json, npcs_json, custom_skills_json, license_note, owner_id, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          ).run(
-            id,
-            title,
-            typeof body.body === 'string' ? body.body : '',
-            typeof body.summary === 'string' ? body.summary : '',
-            JSON.stringify(handouts),
-            JSON.stringify(Array.isArray(body.mysteries) ? body.mysteries : []),
-            JSON.stringify(Array.isArray(body.npcs) ? body.npcs : []),
-            JSON.stringify(Array.isArray(body.customSkills) ? body.customSkills : []),
-            typeof body.licenseNote === 'string' ? body.licenseNote : '',
-            player.id,
-            now,
-            now,
-          );
-          const saved = db.prepare('SELECT * FROM scenarios WHERE id = ?').get(id) as unknown as ScenarioRow;
-          sendJson(res, 201, { scenario: serializeScenario(saved) });
-          return;
-        }
-        const scenarioMatch = /^\/api\/scenarios\/([^/]+)$/.exec(path);
-        if (scenarioMatch) {
-          const scenarioId = scenarioMatch[1]!;
-          const row = db.prepare('SELECT * FROM scenarios WHERE id = ?').get(scenarioId) as ScenarioRow | undefined;
-          if (!row) {
-            sendJson(res, 404, { error: 'シナリオが見つかりません' });
-            return;
-          }
-          if (row.owner_id !== player.id) {
-            sendJson(res, 403, { error: '権限がありません' });
-            return;
-          }
-          if (method === 'GET') {
-            sendJson(res, 200, { scenario: serializeScenario(row) });
-            return;
-          }
-          if (method === 'PUT') {
-            const body = await readJsonBody(req);
-            const curHandouts = JSON.parse(row.handouts_json || '{}') as SessionHandouts;
-            const nextHandouts: SessionHandouts = {
-              public: typeof body.publicHandout === 'string' ? body.publicHandout : (curHandouts.public ?? ''),
-              secrets:
-                body.secretHandouts && typeof body.secretHandouts === 'object'
-                  ? (body.secretHandouts as Record<string, string>)
-                  : (curHandouts.secrets ?? {}),
-            };
-            const now = new Date().toISOString();
-            db.prepare(
-              `UPDATE scenarios
-               SET title = ?, body = ?, summary = ?, handouts_json = ?, mysteries_json = ?,
-                   npcs_json = ?, custom_skills_json = ?, license_note = ?, updated_at = ?
-               WHERE id = ?`,
-            ).run(
-              typeof body.title === 'string' && body.title.trim() ? body.title.trim() : row.title,
-              typeof body.body === 'string' ? body.body : row.body,
-              typeof body.summary === 'string' ? body.summary : row.summary,
-              JSON.stringify(nextHandouts),
-              JSON.stringify(Array.isArray(body.mysteries) ? body.mysteries : JSON.parse(row.mysteries_json || '[]')),
-              JSON.stringify(Array.isArray(body.npcs) ? body.npcs : JSON.parse(row.npcs_json || '[]')),
-              JSON.stringify(Array.isArray(body.customSkills) ? body.customSkills : JSON.parse(row.custom_skills_json || '[]')),
-              typeof body.licenseNote === 'string' ? body.licenseNote : row.license_note,
-              now,
-              scenarioId,
-            );
-            const updated = db.prepare('SELECT * FROM scenarios WHERE id = ?').get(scenarioId) as unknown as ScenarioRow;
-            sendJson(res, 200, { scenario: serializeScenario(updated) });
-            return;
-          }
-          if (method === 'DELETE') {
-            const used = db.prepare('SELECT id FROM sessions WHERE scenario_id = ? LIMIT 1').get(scenarioId);
-            if (used) {
-              sendJson(res, 409, { error: 'このシナリオを使用中のルームがあるため削除できません' });
-              return;
-            }
-            db.prepare('DELETE FROM scenarios WHERE id = ?').run(scenarioId);
-            sendJson(res, 200, { deleted: true });
-            return;
-          }
         }
 
         if (method === 'POST' && path === '/api/uploads/avatar') {
@@ -1712,46 +1598,36 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
           const sceneTitle = typeof body.sceneTitle === 'string' && body.sceneTitle.trim() ? body.sceneTitle.trim() : '導入';
           const quickstart = body.quickstart ? 1 : 0;
           const now = new Date().toISOString();
-          let scenarioId = '';
-          if (typeof body.scenarioId === 'string' && body.scenarioId.trim()) {
-            const existingSc = db
-              .prepare('SELECT id, owner_id FROM scenarios WHERE id = ?')
-              .get(body.scenarioId.trim()) as { id: string; owner_id: string | null } | undefined;
-            if (!existingSc || existingSc.owner_id !== player.id) {
-              sendJson(res, 400, { error: '指定されたシナリオが見つかりません' });
-              return;
-            }
-            scenarioId = existingSc.id;
-          } else {
-            scenarioId = generateId();
-            const npcs = Array.isArray(body.npcs) ? body.npcs : [];
-            const mysteries = Array.isArray(body.mysteries) ? body.mysteries : [];
-            const customSkills = Array.isArray(body.customSkills) ? body.customSkills : [];
-            const handouts: SessionHandouts = {
-              public: typeof body.publicHandout === 'string' ? body.publicHandout : '',
-              secrets:
-                body.secretHandouts && typeof body.secretHandouts === 'object'
-                  ? (body.secretHandouts as Record<string, string>)
-                  : {},
-            };
-            db.prepare(
-              `INSERT INTO scenarios (id, title, body, summary, handouts_json, mysteries_json, npcs_json, custom_skills_json, license_note, owner_id, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            ).run(
-              scenarioId,
-              title,
-              typeof body.scenarioBody === 'string' ? body.scenarioBody : '',
-              typeof body.summary === 'string' ? body.summary : '',
-              JSON.stringify(handouts),
-              JSON.stringify(mysteries),
-              JSON.stringify(npcs),
-              JSON.stringify(customSkills),
-              typeof body.licenseNote === 'string' ? body.licenseNote : '',
-              player.id,
-              now,
-              now,
-            );
+          const requestedScenarioId = typeof body.scenarioId === 'string' ? body.scenarioId.trim() : '';
+          const catalogScenario = requestedScenarioId
+            ? loadScenarioCatalog(scenarioCatalogDir).find((entry) => entry.id === requestedScenarioId)
+            : undefined;
+          if (!catalogScenario) {
+            sendJson(res, 400, { error: '使用するシナリオを一覧から選択してください' });
+            return;
           }
+          const scenarioId = generateId();
+          const handouts: SessionHandouts = {
+            public: catalogScenario.publicHandout,
+            secrets: catalogScenario.secretHandouts,
+          };
+          db.prepare(
+            `INSERT INTO scenarios (id, title, body, summary, handouts_json, mysteries_json, npcs_json, custom_skills_json, license_note, owner_id, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ).run(
+            scenarioId,
+            catalogScenario.title,
+            catalogScenario.body,
+            catalogScenario.summary,
+            JSON.stringify(handouts),
+            JSON.stringify(catalogScenario.mysteries),
+            JSON.stringify(catalogScenario.npcs),
+            JSON.stringify(catalogScenario.customSkills),
+            catalogScenario.licenseNote,
+            player.id,
+            now,
+            now,
+          );
           const houseRulesObj =
             typeof body.houseRules === 'string' ? { text: body.houseRules } : (body.houseRules ?? {});
           // 既存のPhase 2結合テスト互換のため、aiDlEnabled 未指定時は false を既定にする

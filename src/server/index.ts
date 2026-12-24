@@ -9,6 +9,7 @@ const app = createAppServer({
   dbPath: join(DATA_DIR, 'emoklore.sqlite'),
   uploadsDir: join(DATA_DIR, 'uploads'),
   staticDir: join(process.cwd(), 'dist', 'client'),
+  scenarioCatalogDir: process.env.SCENARIO_DIR ?? join(process.cwd(), 'scenarios'),
 });
 
 app.server.listen(PORT, HOST, () => {

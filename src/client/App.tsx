@@ -7,7 +7,7 @@ import {
   type PlayerInfo,
   type RoomSummary,
   type SavedCharacter,
-  type ScenarioSummaryItem,
+  type ScenarioCatalogItem,
 } from './api.ts';
 import { CharacterWizard } from './views/CharacterWizard.tsx';
 import { LobbyView } from './views/LobbyView.tsx';
@@ -23,7 +23,7 @@ export function App() {
   const [rooms, setRooms] = useState<RoomSummary[]>([]);
   const [characters, setCharacters] = useState<SavedCharacter[]>([]);
   const [presets, setPresets] = useState<LlmPresetView[]>([]);
-  const [scenarios, setScenarios] = useState<ScenarioSummaryItem[]>([]);
+  const [scenarios, setScenarios] = useState<ScenarioCatalogItem[]>([]);
   const [view, setView] = useState<ViewState>({ kind: 'lobby' });
   const [booting, setBooting] = useState(true);
 

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -144,6 +144,28 @@ function startMockLlm(): Promise<{
   });
 }
 
+function writeCatalogScenario(dir: string, id: string, patch: JsonObj = {}): string {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, `${id}.json`),
+    JSON.stringify({
+      schemaVersion: 1,
+      id,
+      title: '試験シナリオ',
+      summary: '試験用の概要',
+      body: '試験用の本文',
+      publicHandout: '',
+      secretHandouts: {},
+      npcs: [],
+      mysteries: [],
+      customSkills: [],
+      licenseNote: 'テスト用',
+      ...patch,
+    }),
+  );
+  return id;
+}
+
 async function api(baseUrl: string, path: string, opts: { method?: string; token?: string; body?: unknown } = {}) {
   const res = await fetch(`${baseUrl}${path}`, {
     method: opts.method ?? 'GET',
@@ -159,7 +181,12 @@ async function api(baseUrl: string, path: string, opts: { method?: string; token
 test('AI-DL E2E: プリセット・接続テスト・gate再試行・ツール・PC除外・秘密漏れ・作り直し・書き換え・ストップ・要約', async (t) => {
   const mock = await startMockLlm();
   const dir = mkdtempSync(join(tmpdir(), 'emoklore-ai-e2e-'));
-  const app = createAppServer({ dbPath: join(dir, 'test.sqlite'), uploadsDir: join(dir, 'uploads') });
+  const scenarioCatalogDir = join(dir, 'scenarios');
+  const app = createAppServer({
+    dbPath: join(dir, 'test.sqlite'),
+    uploadsDir: join(dir, 'uploads'),
+    scenarioCatalogDir,
+  });
   await new Promise<void>((res) => app.server.listen(0, '127.0.0.1', () => res()));
   const baseUrl = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
   const wsBase = `ws://127.0.0.1:${(app.server.address() as AddressInfo).port}/ws`;
@@ -231,28 +258,22 @@ test('AI-DL E2E: プリセット・接続テスト・gate再試行・ツール�
   assert.equal(charRes.status, 201);
   const charId = (charRes.data.character as JsonObj).id as string;
 
-  // シナリオ登録
-  const scRes = await api(baseUrl, '/api/scenarios', {
-    method: 'POST',
-    token: hostToken,
-    body: {
-      title: '架空の洋館',
-      summary: '廃洋館を調査する',
-      body: '書斎には古い日記がある。鏡の間に入ると共鳴判定が発生する。',
-      publicHandout: '洋館を調べに来ている。',
-      npcs: [{ id: 'n1', name: '管理人', initial: '管', note: '無口' }],
-      mysteries: [
-        {
-          id: 'm1',
-          name: '鏡の少女',
-          emotion: '孤独',
-          resonanceTable: ['目線1', '目線2', '目線3', '目線4', '目線5', '目線6'],
-        },
-      ],
-    },
+  // 変換済みシナリオをカタログに配置
+  const scenarioId = writeCatalogScenario(scenarioCatalogDir, 'mansion', {
+    title: '架空の洋館',
+    summary: '廃洋館を調査する',
+    body: '書斎には古い日記がある。鏡の間に入ると共鳴判定が発生する。',
+    publicHandout: '洋館を調べに来ている。',
+    npcs: [{ id: 'n1', name: '管理人', initial: '管', note: '無口' }],
+    mysteries: [
+      {
+        id: 'm1',
+        name: '鏡の少女',
+        emotion: '孤独',
+        resonanceTable: ['目線1', '目線2', '目線3', '目線4', '目線5', '目線6'],
+      },
+    ],
   });
-  assert.equal(scRes.status, 201);
-  const scenarioId = (scRes.data.scenario as JsonObj).id as string;
 
   // ルーム作成（AI-DL有効）と参加
   const roomRes = await api(baseUrl, '/api/rooms', {
@@ -411,7 +432,13 @@ test('AI-DL E2E: プリセット・接続テスト・gate再試行・ツール�
 test('AI-DL E2E: チャット送信でAI-DLへ渡り、生成中は受け付けない', async (t) => {
   const mock = await startMockLlm();
   const dir = mkdtempSync(join(tmpdir(), 'emoklore-ai-chat-'));
-  const app = createAppServer({ dbPath: join(dir, 'test.sqlite'), uploadsDir: join(dir, 'uploads') });
+  const scenarioCatalogDir = join(dir, 'scenarios');
+  const scenarioId = writeCatalogScenario(scenarioCatalogDir, 'chat-test');
+  const app = createAppServer({
+    dbPath: join(dir, 'test.sqlite'),
+    uploadsDir: join(dir, 'uploads'),
+    scenarioCatalogDir,
+  });
   await new Promise<void>((res) => app.server.listen(0, '127.0.0.1', () => res()));
   const port = (app.server.address() as AddressInfo).port;
   const baseUrl = `http://127.0.0.1:${port}`;
@@ -459,6 +486,7 @@ test('AI-DL E2E: チャット送信でAI-DLへ渡り、生成中は受け付け�
     body: {
       title: 'チャット検証卓',
       passphrase: 'pass',
+      scenarioId,
       aiConfig: { aiDlEnabled: true, dlPresetId: presetId, secretLeakCheck: false },
     },
   });

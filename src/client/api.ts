@@ -136,20 +136,14 @@ export interface ScenarioMystery {
   possessionNote?: string;
 }
 
-export interface ScenarioSummaryItem {
+export interface ScenarioCatalogItem {
   id: string;
   title: string;
-  body: string;
   summary: string;
-  publicHandout: string;
-  secretHandouts: Record<string, string>;
-  mysteries: ScenarioMystery[];
-  npcs: ScenarioNpc[];
-  customSkills: SkillDef[];
+  npcCount: number;
+  mysteryCount: number;
+  bodyLength: number;
   licenseNote: string;
-  ownerId: string | null;
-  createdAt: string;
-  updatedAt: string;
 }
 
 export interface LlmSampling {
@@ -407,18 +401,7 @@ export const api = {
     request<{ deleted: boolean }>(`/api/llm/presets/${id}`, { method: 'DELETE' }),
   testLlmConnection: (payload: Record<string, unknown>) =>
     request<ConnectionTestResult>('/api/llm/test', { method: 'POST', body: payload }),
-  listScenarios: () => request<{ scenarios: ScenarioSummaryItem[] }>('/api/scenarios'),
-  createScenario: (payload: Record<string, unknown>) =>
-    request<{ scenario: ScenarioSummaryItem }>('/api/scenarios', { method: 'POST', body: payload }),
-  draftScenario: (text: string, fallbackTitle: string) =>
-    request<{ draft: Pick<ScenarioSummaryItem, 'npcs' | 'mysteries' | 'title' | 'summary' | 'publicHandout'> }>(
-      '/api/scenarios/draft',
-      { method: 'POST', body: { text, fallbackTitle } },
-    ),
-  updateScenario: (id: string, payload: Record<string, unknown>) =>
-    request<{ scenario: ScenarioSummaryItem }>(`/api/scenarios/${id}`, { method: 'PUT', body: payload }),
-  deleteScenario: (id: string) =>
-    request<{ deleted: boolean }>(`/api/scenarios/${id}`, { method: 'DELETE' }),
+  listScenarios: () => request<{ scenarios: ScenarioCatalogItem[] }>('/api/scenarios'),
   addMemory: (roomId: string, payload: { kind: 'summary' | 'fact' | 'npc'; content: string }) =>
     request<{ entry: MemoryItemView; memory: MemoryItemView[] }>(`/api/rooms/${roomId}/memory`, {
       method: 'POST',

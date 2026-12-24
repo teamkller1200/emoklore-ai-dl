@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -91,8 +91,26 @@ test('HTTP + WebSocket + SQLite 結合テスト', async (t) => {
   const tempDir = mkdtempSync(join(tmpdir(), 'emoklore-test-'));
   const dbPath = join(tempDir, 'test.sqlite');
   const uploadsDir = join(tempDir, 'uploads');
+  const scenarioCatalogDir = join(tempDir, 'scenarios');
+  mkdirSync(scenarioCatalogDir, { recursive: true });
+  writeFileSync(
+    join(scenarioCatalogDir, 'test-scenario.json'),
+    JSON.stringify({
+      schemaVersion: 1,
+      id: 'test-scenario',
+      title: 'テスト館',
+      summary: 'テスト用',
+      body: 'テスト本文',
+      publicHandout: '全員用ハンドアウト',
+      secretHandouts: {},
+      npcs: [{ id: 'npc1', name: '管理人・佐伯', initial: '管' }],
+      mysteries: [],
+      customSkills: [],
+      licenseNote: 'テスト用',
+    }),
+  );
 
-  let app = createAppServer({ dbPath, uploadsDir });
+  let app = createAppServer({ dbPath, uploadsDir, scenarioCatalogDir });
   await new Promise<void>((res) => app.server.listen(0, '127.0.0.1', () => res()));
   let port = (app.server.address() as AddressInfo).port;
   let baseUrl = `http://127.0.0.1:${port}`;
@@ -198,9 +216,7 @@ test('HTTP + WebSocket + SQLite 結合テスト', async (t) => {
       title: 'テスト館',
       sceneTitle: 'シーン1 ／ 玄関',
       passphrase: 'secret-word',
-      npcs: [{ id: 'npc1', name: '管理人・佐伯', initial: '管' }],
-      publicHandout: '全員用ハンドアウト',
-      secretHandouts: { [pl1Id]: 'PL1だけの秘匿情報' },
+      scenarioId: 'test-scenario',
     },
   });
   assert.equal(roomRes.status, 201);
@@ -248,7 +264,7 @@ test('HTTP + WebSocket + SQLite 結合テスト', async (t) => {
   assert.equal((await api(baseUrl, `/api/rooms/${roomId}/state`, { token: specToken })).status, 403);
   assert.equal((await api(baseUrl, `/api/rooms/${roomId}/join`, { method: 'POST', token: specToken, body: joinBody })).status, 200);
   assert.equal((await api(baseUrl, `/api/rooms/${roomId}`, { method: 'DELETE', token: pl1Token })).status, 403);
-  const tmpRoom = await api(baseUrl, '/api/rooms', { method: 'POST', token: hostToken, body: { title: '閉じる館', sceneTitle: 'x', passphrase: 'p' } });
+  const tmpRoom = await api(baseUrl, '/api/rooms', { method: 'POST', token: hostToken, body: { title: '閉じる館', sceneTitle: 'x', passphrase: 'p', scenarioId: 'test-scenario' } });
   const tmpId = tmpRoom.data.roomId as string;
   assert.equal((await api(baseUrl, `/api/rooms/${tmpId}`, { method: 'DELETE', token: hostToken })).status, 200);
   assert.equal((await api(baseUrl, `/api/rooms/${tmpId}/state`, { token: hostToken })).status, 404);
@@ -426,7 +442,7 @@ test('HTTP + WebSocket + SQLite 結合テスト', async (t) => {
 
   // サーバー再起動後も SQLite から復元される
   await app.close();
-  app = createAppServer({ dbPath, uploadsDir });
+  app = createAppServer({ dbPath, uploadsDir, scenarioCatalogDir });
   await new Promise<void>((res) => app.server.listen(0, '127.0.0.1', () => res()));
   port = (app.server.address() as AddressInfo).port;
   baseUrl = `http://127.0.0.1:${port}`;
