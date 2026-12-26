@@ -1,0 +1,534 @@
+[
+  {
+    "step": 1,
+    "gate": true,
+    "status": 200,
+    "total": 19.520707999999992,
+    "usage": {
+      "completion_tokens": 38,
+      "prompt_tokens": 1356,
+      "total_tokens": 1394,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 1356,
+      "prompt_ms": 13027.118,
+      "prompt_per_token_ms": 9.607019174041298,
+      "prompt_per_second": 104.09055940078227,
+      "predicted_n": 38,
+      "predicted_ms": 2862.691,
+      "predicted_per_token_ms": 77.37002702702702,
+      "predicted_per_second": 12.924901779479518
+    },
+    "text": "{\"check\":\"skill\",\"character\":\"佐倉 遥\",\"skills\":[\"知覚\",\"調査\"],\"dice_bonus\":0,\"required_successes\":1}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 1,
+    "gate": false,
+    "status": 200,
+    "total": 5.160319000000003,
+    "usage": {
+      "completion_tokens": 53,
+      "prompt_tokens": 2867,
+      "total_tokens": 2920,
+      "prompt_tokens_details": {
+        "cached_tokens": 2048
+      }
+    },
+    "timings": {
+      "cache_n": 2048,
+      "prompt_n": 819,
+      "prompt_ms": 3387.625,
+      "prompt_per_token_ms": 4.136294261294261,
+      "prompt_per_second": 241.76229659422162,
+      "predicted_n": 53,
+      "predicted_ms": 1734.637,
+      "predicted_per_token_ms": 33.35840384615385,
+      "predicted_per_second": 29.97745349603404
+    },
+    "text": "{\"segments\":[{\"speaker\":\"narration\",\"text\":\"ほこりっぽい玄関ホールを見回す。2階への階段、書斎の扉、奥の「鏡の間」の扉が見える。管理人の老人、佐伯がランプを持って現れる。\"}]}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 2,
+    "gate": true,
+    "status": 200,
+    "total": 2.49130260000001,
+    "usage": {
+      "completion_tokens": 39,
+      "prompt_tokens": 1458,
+      "total_tokens": 1497,
+      "prompt_tokens_details": {
+        "cached_tokens": 1303
+      }
+    },
+    "timings": {
+      "cache_n": 1303,
+      "prompt_n": 155,
+      "prompt_ms": 1196.659,
+      "prompt_per_token_ms": 7.720380645161291,
+      "prompt_per_second": 129.5272922361341,
+      "predicted_n": 39,
+      "predicted_ms": 1257.887,
+      "predicted_per_token_ms": 33.10228947368421,
+      "predicted_per_second": 30.209390827633964
+    },
+    "text": "{\"check\":\"skill\",\"character\":\"黒田 誠\",\"skills\":[\"交渉\",\"代わりのベース技能\"],\"dice_bonus\":0,\"required_successes\":1}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 2,
+    "gate": false,
+    "status": 200,
+    "total": 4.701080400000007,
+    "usage": {
+      "completion_tokens": 90,
+      "prompt_tokens": 2967,
+      "total_tokens": 3057,
+      "prompt_tokens_details": {
+        "cached_tokens": 2768
+      }
+    },
+    "timings": {
+      "cache_n": 2768,
+      "prompt_n": 199,
+      "prompt_ms": 1351.556,
+      "prompt_per_token_ms": 6.7917386934673365,
+      "prompt_per_second": 147.2377023223603,
+      "predicted_n": 90,
+      "predicted_ms": 3300.069,
+      "predicted_per_token_ms": 37.07942696629213,
+      "predicted_per_second": 26.96913306964188
+    },
+    "text": "{\"segments\":[{\"speaker\":\"narration\",\"text\":\"玄関ホール。佐伯は無表情でランプを握り直し、「鏡の間には入るな。あの子は寂しがっているだけだ」とだけ言った。黒田の問いには、佐伯は答えなかった。\"},{\"speaker\":\"npc:佐伯\",\"expression\":\"怒\",\"style\":\"話し方\",\"text\":\"……余計なことを聞くな。ここはお前らみたいな若造が来る場所じゃない。\"}]}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 3,
+    "gate": true,
+    "status": 200,
+    "total": 2.5686079000000026,
+    "usage": {
+      "completion_tokens": 41,
+      "prompt_tokens": 1576,
+      "total_tokens": 1617,
+      "prompt_tokens_details": {
+        "cached_tokens": 1303
+      }
+    },
+    "timings": {
+      "cache_n": 1303,
+      "prompt_n": 273,
+      "prompt_ms": 1288.536,
+      "prompt_per_token_ms": 4.719912087912088,
+      "prompt_per_second": 211.86835292145503,
+      "predicted_n": 41,
+      "predicted_ms": 1234.095,
+      "predicted_per_token_ms": 30.852375000000002,
+      "predicted_per_second": 32.412415575786305
+    },
+    "text": "{\"check\":\"skill\",\"character\":\"佐倉 遥\",\"skills\":[\"＊調査\",\"代わりのベース技能\"],\"dice_bonus\":0,\"required_successes\":1}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 3,
+    "gate": false,
+    "status": 200,
+    "total": 5.001467900000003,
+    "usage": {
+      "completion_tokens": 111,
+      "prompt_tokens": 3086,
+      "total_tokens": 3197,
+      "prompt_tokens_details": {
+        "cached_tokens": 2768
+      }
+    },
+    "timings": {
+      "cache_n": 2768,
+      "prompt_n": 318,
+      "prompt_ms": 1207.271,
+      "prompt_per_token_ms": 3.7964496855345913,
+      "prompt_per_second": 263.40399131595143,
+      "predicted_n": 111,
+      "predicted_ms": 3752.06,
+      "predicted_per_token_ms": 34.10963636363636,
+      "predicted_per_second": 29.31722840253088
+    },
+    "text": "{\"segments\":[{\"speaker\":\"narration\",\"text\":\"書斎。埃の積もった机の引き出しを片っ端から調べる。奥の引き出しから、少女の日記が見つかる。表紙は破れていて、持ち主の名前は読めない。最後の頁には「鏡のなかの友だちが、歌を最後までうたえば帰してくれると言った」と書かれている。\"},{\"speaker\":\"npc:佐伯\",\"expression\":\"怒\",\"style\":\"話し方\",\"text\":\"……余計なことを聞くな。ここはお前らみたいな若造が来る場所じゃない。\"}]}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 4,
+    "gate": true,
+    "status": 200,
+    "total": 1.476060700000002,
+    "usage": {
+      "completion_tokens": 6,
+      "prompt_tokens": 1713,
+      "total_tokens": 1719,
+      "prompt_tokens_details": {
+        "cached_tokens": 1303
+      }
+    },
+    "timings": {
+      "cache_n": 1303,
+      "prompt_n": 410,
+      "prompt_ms": 1272.58,
+      "prompt_per_token_ms": 3.1038536585365852,
+      "prompt_per_second": 322.1801379873957,
+      "predicted_n": 6,
+      "predicted_ms": 159.547,
+      "predicted_per_token_ms": 31.909399999999998,
+      "predicted_per_second": 31.338727773007328
+    },
+    "text": "{\"check\":\"none\"}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 4,
+    "gate": false,
+    "status": 200,
+    "total": 2.5420090000000055,
+    "usage": {
+      "completion_tokens": 37,
+      "prompt_tokens": 3190,
+      "total_tokens": 3227,
+      "prompt_tokens_details": {
+        "cached_tokens": 2768
+      }
+    },
+    "timings": {
+      "cache_n": 2768,
+      "prompt_n": 422,
+      "prompt_ms": 1233.991,
+      "prompt_per_token_ms": 2.924149289099526,
+      "prompt_per_second": 341.97980374249084,
+      "predicted_n": 37,
+      "predicted_ms": 1261.018,
+      "predicted_per_token_ms": 35.02827777777778,
+      "predicted_per_second": 28.548363306471437
+    },
+    "text": "{\"segments\":[{\"speaker\":\"narration\",\"text\":\"日記の最後の頁を読み上げる。佐伯が突然、背を向けた。ランプの灯りが揺れる。\"}]}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 5,
+    "gate": false,
+    "status": 200,
+    "total": 2.4122660999999934,
+    "usage": {
+      "completion_tokens": 35,
+      "prompt_tokens": 3285,
+      "total_tokens": 3320,
+      "prompt_tokens_details": {
+        "cached_tokens": 2768
+      }
+    },
+    "timings": {
+      "cache_n": 2768,
+      "prompt_n": 517,
+      "prompt_ms": 1342.284,
+      "prompt_per_token_ms": 2.596294003868472,
+      "prompt_per_second": 385.16439144026145,
+      "predicted_n": 35,
+      "predicted_ms": 1058.349,
+      "predicted_per_token_ms": 31.127911764705882,
+      "predicted_per_second": 32.125508693257146
+    },
+    "text": "{\"segments\":[{\"speaker\":\"narration\",\"text\":\"黒田の問いかけに、佐伯は何も答えない。ランプの灯りが小さく揺れた。\"}]}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 6,
+    "gate": true,
+    "status": 200,
+    "total": 2.5454468999999955,
+    "usage": {
+      "completion_tokens": 36,
+      "prompt_tokens": 1764,
+      "total_tokens": 1800,
+      "prompt_tokens_details": {
+        "cached_tokens": 1303
+      }
+    },
+    "timings": {
+      "cache_n": 1303,
+      "prompt_n": 461,
+      "prompt_ms": 1290.534,
+      "prompt_per_token_ms": 2.799422993492408,
+      "prompt_per_second": 357.2164700813771,
+      "predicted_n": 36,
+      "predicted_ms": 1211.118,
+      "predicted_per_token_ms": 34.60337142857143,
+      "predicted_per_second": 28.898918189639655
+    },
+    "text": "{\"check\":\"skill\",\"character\":\"佐倉 遥\",\"skills\":[\"聞き耳\"],\"dice_bonus\":0,\"required_successes\":1}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 6,
+    "gate": false,
+    "status": 200,
+    "total": 4.377635500000004,
+    "usage": {
+      "completion_tokens": 74,
+      "prompt_tokens": 3321,
+      "total_tokens": 3395,
+      "prompt_tokens_details": {
+        "cached_tokens": 2769
+      }
+    },
+    "timings": {
+      "cache_n": 2769,
+      "prompt_n": 552,
+      "prompt_ms": 2038.311,
+      "prompt_per_token_ms": 3.6925923913043475,
+      "prompt_per_second": 270.81245207429095,
+      "predicted_n": 74,
+      "predicted_ms": 2295.255,
+      "predicted_per_token_ms": 31.441849315068495,
+      "predicted_per_second": 31.804745006546113
+    },
+    "text": "{\"segments\":[{\"speaker\":\"narration\",\"text\":\"佐倉は鋭い耳で、佐伯が背を向けた瞬間に、ランプの灯りの奥で何かが小さく息をしたような気配を感じ取る。\"},{speaker\":\"npc:佐伯\",\"expression\":\"驚\",\"style\":\"話し方\",\"text\":\"……っ。……（何も言わない）\"}]}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 7,
+    "gate": true,
+    "status": 200,
+    "total": 2.5191345000000003,
+    "usage": {
+      "completion_tokens": 37,
+      "prompt_tokens": 1797,
+      "total_tokens": 1834,
+      "prompt_tokens_details": {
+        "cached_tokens": 1303
+      }
+    },
+    "timings": {
+      "cache_n": 1303,
+      "prompt_n": 494,
+      "prompt_ms": 1307.819,
+      "prompt_per_token_ms": 2.6474068825910932,
+      "prompt_per_second": 377.72811069421687,
+      "predicted_n": 37,
+      "predicted_ms": 1170.171,
+      "predicted_per_token_ms": 32.50475,
+      "predicted_per_second": 30.764734384974503
+    },
+    "text": "{\"check\":\"resonance\",\"targets\":[\"佐倉 遥\",\"黒田 誠\"],\"strength\":5,\"increase\":1,\"emotion\":\"孤独\"}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 7,
+    "gate": false,
+    "status": 200,
+    "total": 10.846472900000007,
+    "usage": {
+      "completion_tokens": 51,
+      "prompt_tokens": 3500,
+      "total_tokens": 3551,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 3500,
+      "prompt_ms": 9205.849,
+      "prompt_per_token_ms": 2.6302425714285715,
+      "prompt_per_second": 380.1930707314447,
+      "predicted_n": 51,
+      "predicted_ms": 1597.914,
+      "predicted_per_token_ms": 31.95828,
+      "predicted_per_second": 31.290795374469464
+    },
+    "text": "{\"segments\":[{\"speaker\":\"narration\",\"text\":\"二人は鏡の間の扉を開ける。壁一面の鏡に映る自分の背後に、小さな少女が立っている。鏡の少女は寂しそうに、誘うように手を差し伸べる。\"}]}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 8,
+    "gate": true,
+    "status": 200,
+    "total": 8.143794899999994,
+    "usage": {
+      "completion_tokens": 37,
+      "prompt_tokens": 1797,
+      "total_tokens": 1834,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 1797,
+      "prompt_ms": 6779.829,
+      "prompt_per_token_ms": 3.7728597662771284,
+      "prompt_per_second": 265.05093270051503,
+      "predicted_n": 37,
+      "predicted_ms": 1322.7,
+      "predicted_per_token_ms": 36.74166666666667,
+      "predicted_per_second": 27.217056021773644
+    },
+    "text": "{\"check\":\"resonance\",\"targets\":[\"佐倉 遥\",\"黒田 誠\"],\"strength\":5,\"increase\":1,\"emotion\":\"孤独\"}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 8,
+    "gate": false,
+    "status": 200,
+    "total": 11.1921391,
+    "usage": {
+      "completion_tokens": 48,
+      "prompt_tokens": 3668,
+      "total_tokens": 3716,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 3668,
+      "prompt_ms": 9362.048,
+      "prompt_per_token_ms": 2.5523576881134136,
+      "prompt_per_second": 391.79461587891876,
+      "predicted_n": 48,
+      "predicted_ms": 1785.136,
+      "predicted_per_token_ms": 37.9816170212766,
+      "predicted_per_second": 26.3285262299343
+    },
+    "text": "{\"segments\":[{\"speaker\":\"narration\",\"text\":\"鏡の少女は寂しそうに、誘うように手を差し伸べる。佐倉はミラクルでハウリングし、鏡から目を離せない状態になる。\"}]}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 9,
+    "gate": true,
+    "status": 200,
+    "total": 5.628477899999998,
+    "usage": {
+      "completion_tokens": 6,
+      "prompt_tokens": 1772,
+      "total_tokens": 1778,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 1772,
+      "prompt_ms": 5395.773,
+      "prompt_per_token_ms": 3.0450186230248306,
+      "prompt_per_second": 328.40521645369444,
+      "predicted_n": 6,
+      "predicted_ms": 180.251,
+      "predicted_per_token_ms": 36.050200000000004,
+      "predicted_per_second": 27.73909714786603
+    },
+    "text": "{\"check\":\"none\"}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 9,
+    "gate": false,
+    "status": 200,
+    "total": 3.655998800000001,
+    "usage": {
+      "completion_tokens": 48,
+      "prompt_tokens": 3727,
+      "total_tokens": 3775,
+      "prompt_tokens_details": {
+        "cached_tokens": 3152
+      }
+    },
+    "timings": {
+      "cache_n": 3152,
+      "prompt_n": 575,
+      "prompt_ms": 2109.491,
+      "prompt_per_token_ms": 3.66868,
+      "prompt_per_second": 272.5776028435295,
+      "predicted_n": 48,
+      "predicted_ms": 1502.01,
+      "predicted_per_token_ms": 31.957659574468085,
+      "predicted_per_second": 31.291402853509627
+    },
+    "text": "{\"segments\":[{\"speaker\":\"narration\",\"text\":\"鏡の少女は寂しそうに、誘うように手を差し伸べる。佐倉はミラクルでハウリングし、鏡から目を離せない状態になる。\"}]}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 10,
+    "gate": true,
+    "status": 200,
+    "total": 1.455235800000024,
+    "usage": {
+      "completion_tokens": 6,
+      "prompt_tokens": 1798,
+      "total_tokens": 1804,
+      "prompt_tokens_details": {
+        "cached_tokens": 1303
+      }
+    },
+    "timings": {
+      "cache_n": 1303,
+      "prompt_n": 495,
+      "prompt_ms": 1255.623,
+      "prompt_per_token_ms": 2.536612121212121,
+      "prompt_per_second": 394.226611013019,
+      "predicted_n": 6,
+      "predicted_ms": 154.825,
+      "predicted_per_token_ms": 30.964999999999996,
+      "predicted_per_second": 32.29452607782981
+    },
+    "text": "{\"check\":\"none\"}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 10,
+    "gate": false,
+    "status": 200,
+    "total": 3.6508349000000164,
+    "usage": {
+      "completion_tokens": 47,
+      "prompt_tokens": 3786,
+      "total_tokens": 3833,
+      "prompt_tokens_details": {
+        "cached_tokens": 3211
+      }
+    },
+    "timings": {
+      "cache_n": 3211,
+      "prompt_n": 575,
+      "prompt_ms": 2152.872,
+      "prompt_per_token_ms": 3.744125217391304,
+      "prompt_per_second": 267.085084482496,
+      "predicted_n": 47,
+      "predicted_ms": 1457.254,
+      "predicted_per_token_ms": 31.679434782608695,
+      "predicted_per_second": 31.56621975304237
+    },
+    "text": "{\"segments\":[{\"speaker\":\"narration\",\"text\":\"鏡の間を出た二人は、洋館の玄関で佐伯に別れを告げる。佐伯はランプを握り直したまま、何も言わずに二人を見送った。\"}]}",
+    "reasoning": "",
+    "tools": []
+  }
+]
