@@ -123,7 +123,7 @@ export function LobbyView(props: LobbyViewProps) {
   };
 
   const handleLeaveRoom = async (roomId: string, title: string) => {
-    if (!window.confirm(`「${title}」から抜けますか？ 再び入るには合言葉が必要です。`)) return;
+    if (!window.confirm(`「${title}」から抜けますか？ 再び入るにはルームID（合言葉があれば合言葉も）が必要です。`)) return;
     setError('');
     try {
       await api.leaveRoom(roomId);
@@ -354,15 +354,15 @@ export function LobbyView(props: LobbyViewProps) {
               </div>
 
               <form className="card" onSubmit={handleJoinRoom}>
-                <div style={{ fontWeight: 700, fontSize: 16 }}>合言葉でルームに参加する</div>
+                <div style={{ fontWeight: 700, fontSize: 16 }}>ルームに参加する</div>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
                   <label className="label">
                     ルームID
                     <input className="input" value={joinRoomId} onChange={(e) => setJoinRoomId(e.target.value)} required />
                   </label>
                   <label className="label">
-                    合言葉
-                    <input className="input" type="password" value={joinPass} onChange={(e) => setJoinPass(e.target.value)} required />
+                    合言葉（設定されている場合）
+                    <input className="input" type="password" value={joinPass} onChange={(e) => setJoinPass(e.target.value)} />
                   </label>
                   <label className="label">
                     参加形式
@@ -376,7 +376,7 @@ export function LobbyView(props: LobbyViewProps) {
                       使用する共鳴者
                       <select className="select" value={joinCharId} onChange={(e) => setJoinCharId(e.target.value)}>
                         <option value="">（あとで選ぶ）</option>
-                        {props.characters.map((c) => (
+                        {props.characters.filter((c) => c.status !== 'lost').map((c) => (
                           <option key={c.id} value={c.id}>{c.name}</option>
                         ))}
                       </select>
@@ -404,8 +404,8 @@ export function LobbyView(props: LobbyViewProps) {
                 <input className="input" value={sceneTitle} onChange={(e) => setSceneTitle(e.target.value)} />
               </label>
               <label className="label">
-                合言葉
-                <input className="input" type="password" value={createPass} onChange={(e) => setCreatePass(e.target.value)} required />
+                合言葉（任意）
+                <input className="input" type="password" value={createPass} onChange={(e) => setCreatePass(e.target.value)} placeholder="空欄なら、ルームIDを知る人は誰でも入れます" />
               </label>
               <label className="label">
                 使用するシナリオ
@@ -445,7 +445,7 @@ export function LobbyView(props: LobbyViewProps) {
                 ホストがPLを兼ねる場合の共鳴者（任意）
                 <select className="select" value={hostCharId} onChange={(e) => setHostCharId(e.target.value)}>
                   <option value="">（DL専任）</option>
-                  {props.characters.map((c) => (
+                  {props.characters.filter((c) => c.status !== 'lost').map((c) => (
                     <option key={c.id} value={c.id}>{c.name}</option>
                   ))}
                 </select>
@@ -499,7 +499,7 @@ export function LobbyView(props: LobbyViewProps) {
                     </div>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                       <div className="font-display" style={{ fontSize: 20, fontWeight: 800, color: 'var(--gold)' }}>
-                        {ch.name}
+                        {ch.name}{ch.status === 'lost' ? '【ロスト】' : ''}
                       </div>
                       <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
                         {ch.profile.occupation || '職業未入力'} ／ HP {ch.maxHp} ／ MP {ch.maxMp} ／ 〈∞共鳴〉Lv{ch.resonanceInitial}
@@ -521,6 +521,11 @@ export function LobbyView(props: LobbyViewProps) {
                           </span>
                         )}
                       </div>
+                      {ch.echoes.length > 0 && (
+                        <div style={{ fontSize: 13, color: 'var(--lilac)' }}>
+                          ［∞残響］{ch.echoes.map((e) => `${e.scenarioName}／${e.emotion}${e.used ? '（使用済み）' : ''}`).join('、')}
+                        </div>
+                      )}
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>

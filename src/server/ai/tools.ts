@@ -10,9 +10,9 @@ import {
   cryptoRng,
   rollFormula,
 } from '../../rules/index.ts';
-import type { AbilityKey, Condition, CharacterStatus, SkillDef } from '../../rules/index.ts';
+import type { Abilities, AbilityKey, CharacterSkill, Condition, CharacterStatus, SkillDef } from '../../rules/index.ts';
 import { generateId } from '../auth.ts';
-import { appendEvent, rebuildSessionState } from '../events.ts';
+import { appendEvent, rebuildSessionState, setSessionState } from '../events.ts';
 import type { ParsedToolCall, ToolDefinition } from './client.ts';
 import { upsertMemory } from './memory.ts';
 import type { PromptMember } from './prompt.ts';
@@ -286,6 +286,52 @@ export function searchRuleData(query: string, customSkills: readonly SkillDef[])
   return hits.slice(0, 12).join('\n');
 }
 
+// AI-DLのツールとホストの操作の両方から呼ぶ
+export function startRound(
+  db: DatabaseSync,
+  sessionId: string,
+  pcs: ReadonlyArray<{ id: string; name: string; abilities: Abilities; skills: readonly CharacterSkill[] }>,
+  customSkills: readonly SkillDef[],
+  input: { ability?: unknown; plusSkill?: unknown; endCondition?: unknown },
+  extra: Record<string, unknown> = {},
+): { ok: boolean; error?: string; [key: string]: unknown } {
+  const ability = String(input.ability ?? '身体') as AbilityKey;
+  if (!VALID_ABILITIES.has(ability)) return { ok: false, error: `能力値が不正です: ${ability}` };
+  if (rebuildSessionState(db, sessionId).round) return { ok: false, error: 'すでにラウンド進行中です' };
+  if (pcs.length === 0) return { ok: false, error: '参加している共鳴者がいません' };
+  const plusSkillName = typeof input.plusSkill === 'string' ? normalizeKey(input.plusSkill) : '';
+  const plusSkillDef = plusSkillName
+    ? [...DEFAULT_SKILLS, ...customSkills].find((s) => normalizeKey(s.name) === plusSkillName || s.id === plusSkillName)
+    : undefined;
+  const levelOf = (skills: readonly CharacterSkill[], id: string | undefined): number =>
+    skills.find((s) => s.skillId === id)?.level ?? 0;
+
+  const { participants } = createRound(
+    pcs.map((c) => ({
+      id: c.id,
+      name: c.name,
+      initiative: c.abilities[ability] + levelOf(c.skills, plusSkillDef?.id),
+      crisisSenseLevel: levelOf(c.skills, 'kikisatchi'),
+    })),
+    { initiativeAbility: ability, plusSkillId: plusSkillDef?.id ?? null, rng: cryptoRng },
+  );
+  const endCondition = String(input.endCondition ?? '').trim() || '戦闘終了';
+  appendEvent(db, sessionId, 'round_started', {
+    ...extra,
+    initiativeAbility: ability,
+    plusSkillName: plusSkillDef?.name ?? null,
+    endCondition,
+    order: participants,
+  });
+  return {
+    ok: true,
+    initiativeAbility: ability,
+    endCondition,
+    order: participants.map((p) => `${p.name}(${p.initiative})`),
+    currentTurn: participants[0]!.name,
+  };
+}
+
 export function executeNarrationTool(
   call: ParsedToolCall,
   ctx: ToolExecutionContext,
@@ -439,54 +485,14 @@ export function executeNarrationTool(
   }
 
   if (call.name === 'start_round') {
-    const ability = String(args.initiative_ability ?? '身体') as AbilityKey;
-    if (!VALID_ABILITIES.has(ability)) return { ok: false, error: `能力値が不正です: ${ability}` };
-    const plusSkillName = typeof args.plus_skill === 'string' && args.plus_skill.trim() ? normalizeKey(args.plus_skill) : null;
-    const endCondition = String(args.end_condition ?? '戦闘終了');
-    const skillCatalog = [...DEFAULT_SKILLS, ...ctx.customSkills];
-    const plusSkillDef = plusSkillName
-      ? skillCatalog.find((s) => normalizeKey(s.name) === plusSkillName || s.id === plusSkillName)
-      : undefined;
-
-    const participants = ctx.members
-      .filter((m) => m.character !== null)
-      .map((m) => {
-        const c = m.character!;
-        const skillLv = plusSkillDef
-          ? (c.skills.find((s) => s.skillId === plusSkillDef.id)?.level ?? 0)
-          : 0;
-        const crisisSenseLevel = c.skills.find((s) => s.skillId === 'kiki_sacchi')?.level ?? 0;
-        return {
-          id: c.id,
-          name: c.name,
-          initiative: c.abilities[ability] + skillLv,
-          crisisSenseLevel,
-        };
-      });
-
-    const roundState = createRound(participants, {
-      initiativeAbility: ability,
-      plusSkillId: plusSkillDef?.id ?? null,
-      rng: cryptoRng,
-    });
-    appendEvent(ctx.db, ctx.sessionId, 'round_started', {
-      aiTurnId: ctx.aiTurnId,
-      initiativeAbility: ability,
-      plusSkillName: plusSkillDef?.name ?? null,
-      endCondition,
-      order: roundState.participants.map((p) => ({
-        id: p.id,
-        name: p.name,
-        initiative: p.initiative,
-        tieBreaker: p.tieBreaker,
-      })),
-    });
-    return {
-      ok: true,
-      initiativeAbility: ability,
-      endCondition,
-      order: roundState.participants.map((p) => `${p.name}(${p.initiative})`),
-    };
+    return startRound(
+      ctx.db,
+      ctx.sessionId,
+      ctx.members.flatMap((m) => m.character ?? []),
+      ctx.customSkills,
+      { ability: args.initiative_ability, plusSkill: args.plus_skill, endCondition: args.end_condition },
+      { aiTurnId: ctx.aiTurnId },
+    );
   }
 
   if (call.name === 'end_round') {
@@ -544,12 +550,7 @@ export function executeNarrationTool(
 
   if (call.name === 'end_session') {
     const outcome = String(args.outcome ?? '終了').trim();
-    ctx.db.prepare("UPDATE sessions SET state = 'ended' WHERE id = ?").run(ctx.sessionId);
-    appendEvent(ctx.db, ctx.sessionId, 'session_state_changed', {
-      aiTurnId: ctx.aiTurnId,
-      state: 'ended',
-      outcome,
-    });
+    setSessionState(ctx.db, ctx.sessionId, 'ended', { aiTurnId: ctx.aiTurnId, outcome });
     return { ok: true, state: 'ended', outcome };
   }
 

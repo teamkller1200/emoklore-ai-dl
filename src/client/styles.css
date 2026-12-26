@@ -512,6 +512,27 @@ textarea:focus-visible {
   white-space: pre-wrap;
 }
 
+.turn-order {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.turn-order li {
+  padding: 4px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+}
+
+.turn-order .current {
+  border-color: var(--gold);
+  color: var(--gold);
+  font-weight: 700;
+}
+
 .check-panel {
   flex: none;
   margin: 0 24px 16px;

@@ -1,12 +1,17 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { createInitialStatus } from '../rules/index.ts';
+import { advanceRound, createInitialStatus, currentTurnId, takeTurn } from '../rules/index.ts';
 import type {
   Abilities,
+  AbilityKey,
   CharacterSkill,
   CharacterStatus,
   CheckResult,
   Condition,
+  EchoEntry,
   EmotionMatch,
+  RoundParticipant,
+  RoundState,
+  RoundTurnAction,
 } from '../rules/index.ts';
 import { generateId } from './auth.ts';
 
@@ -44,6 +49,24 @@ export interface PendingCheck {
   defender?: 'a' | 'b' | 'none';
   opponentNpc?: string;
   relatedCheckId?: string;
+  harmonyApplied?: boolean;
+  npcResult?: CheckResult;
+}
+
+// 判定の直後に、エコーを使うかの返事を待っている判定
+export interface PendingEcho {
+  checkId: string;
+  playerId: string;
+  characterId: string;
+  characterName: string;
+}
+
+export type SessionState = 'prep' | 'rules' | 'playing' | 'ended';
+
+interface StatusChange {
+  characterId: string;
+  from: string;
+  to: string;
 }
 
 export interface PendingApproval {
@@ -60,7 +83,8 @@ export interface RoundView {
   initiativeAbility: string;
   plusSkillName: string | null;
   endCondition: string;
-  order: Array<{ id: string; name: string; initiative: number; tieBreaker: number[] }>;
+  state: RoundState;
+  currentId: string | null; // null なら全員の手番が終わり、DLの描写を待っている
 }
 
 export interface RevealedHandoutView {
@@ -83,6 +107,7 @@ export interface SessionEventRecord {
 export interface RebuiltSessionState {
   charStates: Record<string, CharacterStatus>;
   pendingChecks: PendingCheck[];
+  pendingEchoes: PendingEcho[];
   pendingApproval: PendingApproval | null;
   round: RoundView | null;
   revealedHandouts: RevealedHandoutView[];
@@ -185,30 +210,155 @@ export function applyNarrationEdits(
     });
 }
 
+export function readEchoes(db: DatabaseSync, characterId: string): EchoEntry[] {
+  const row = db.prepare('SELECT echoes_json FROM characters WHERE id = ?').get(characterId) as
+    | { echoes_json: string }
+    | undefined;
+  return row ? (JSON.parse(row.echoes_json) as EchoEntry[]) : [];
+}
+
+function writeEchoes(db: DatabaseSync, characterId: string, echoes: EchoEntry[]): void {
+  db.prepare('UPDATE characters SET echoes_json = ? WHERE id = ?').run(JSON.stringify(echoes), characterId);
+}
+
+export function gainEcho(
+  db: DatabaseSync,
+  sessionId: string,
+  character: { id: string; name: string },
+  scenarioName: string,
+  emotion: string,
+): void {
+  const echo: EchoEntry = { id: generateId(), scenarioName, emotion, used: false };
+  writeEchoes(db, character.id, [...readEchoes(db, character.id), echo]);
+  appendEvent(db, sessionId, 'echo_gained', {
+    characterId: character.id,
+    characterName: character.name,
+    echoId: echo.id,
+    scenarioName,
+    emotion,
+  });
+}
+
+// 残響は1つにつき生涯1回だけ使える。echoId を省くと、未使用のうち最も古いものを使う
+export function consumeEcho(
+  db: DatabaseSync,
+  sessionId: string,
+  effect: 'harmony' | 'echo' | 'noise_gate',
+  character: { id: string; name: string },
+  echoId: unknown,
+  extra: Record<string, unknown>,
+): void {
+  const echoes = readEchoes(db, character.id);
+  const echo = echoes.find((e) => !e.used && (!echoId || e.id === echoId));
+  if (!echo) throw new Error('未使用の［∞残響］がありません');
+  echo.used = true;
+  writeEchoes(db, character.id, echoes);
+  appendEvent(db, sessionId, 'echo_used', {
+    effect,
+    echoId: echo.id,
+    characterId: character.id,
+    characterName: character.name,
+    ...extra,
+  });
+}
+
+// エコー: 直前の判定結果を無効にして判定待ちへ戻す。憑依判定なら、続けて出た抵抗判定の依頼も取り消す
+export function rerollWithEcho(
+  db: DatabaseSync,
+  sessionId: string,
+  target: PendingEcho,
+  echoId: unknown,
+): void {
+  const events = getActiveEvents(db, sessionId);
+  const rolled = events.findLast((e) => e.type === 'check_rolled' && e.payload.checkId === target.checkId);
+  if (!rolled) throw new Error('振り直す判定が見つかりません');
+  const invalidatedEventIds = [
+    rolled.id,
+    ...events
+      .filter((e) => e.type === 'check_requested' && e.payload.relatedCheckId === target.checkId)
+      .map((e) => e.id),
+  ];
+  consumeEcho(db, sessionId, 'echo', { id: target.characterId, name: target.characterName }, echoId, {
+    checkId: target.checkId,
+    invalidatedEventIds,
+    previousResult: rolled.payload.result,
+    npcResult: rolled.payload.npcResult,
+  });
+  const stmt = db.prepare('UPDATE events SET invalidated = 1 WHERE id = ?');
+  for (const id of invalidatedEventIds) stmt.run(id);
+}
+
+function applyStatusChanges(db: DatabaseSync, changes: readonly StatusChange[]): void {
+  const stmt = db.prepare('UPDATE characters SET status = ? WHERE id = ?');
+  for (const c of changes) stmt.run(c.to, c.characterId);
+}
+
+const invertStatusChanges = (value: unknown): StatusChange[] =>
+  (Array.isArray(value) ? (value as StatusChange[]) : []).map((c) => ({ ...c, from: c.to, to: c.from }));
+
+// 逸脱したまま終わった共鳴者はロストにする。終了を取り消したら元に戻す（spec.md 3.10節）
+export function setSessionState(
+  db: DatabaseSync,
+  sessionId: string,
+  state: SessionState,
+  extra: Record<string, unknown> = {},
+): void {
+  const { state: from } = db.prepare('SELECT state FROM sessions WHERE id = ?').get(sessionId) as {
+    state: SessionState;
+  };
+  if (from === state) return;
+  let statusChanges: StatusChange[] = [];
+  if (state === 'ended') {
+    statusChanges = Object.entries(rebuildSessionState(db, sessionId).charStates)
+      .filter(([, st]) => st.conditions.includes('逸脱'))
+      .map(([characterId]) => ({ characterId, from: 'active', to: 'lost' }));
+  } else if (from === 'ended') {
+    const ended = getActiveEvents(db, sessionId).findLast(
+      (e) => e.type === 'session_state_changed' && e.payload.state === 'ended',
+    );
+    statusChanges = invertStatusChanges(ended?.payload.statusChanges);
+  }
+  applyStatusChanges(db, statusChanges);
+  db.prepare('UPDATE sessions SET state = ? WHERE id = ?').run(state, sessionId);
+  appendEvent(db, sessionId, 'session_state_changed', { ...extra, state, from, statusChanges });
+}
+
+// 取り消すイベントのうち、events の外（characters、sessions）を書き換えたものを元に戻す
+function revertSideEffects(
+  db: DatabaseSync,
+  sessionId: string,
+  events: readonly SessionEventRecord[],
+): void {
+  for (const { type, payload: p } of [...events].reverse()) {
+    if (type === 'session_state_changed' && typeof p.from === 'string') {
+      applyStatusChanges(db, invertStatusChanges(p.statusChanges));
+      db.prepare('UPDATE sessions SET state = ? WHERE id = ?').run(p.from, sessionId);
+    } else if (type === 'echo_gained') {
+      const charId = String(p.characterId);
+      writeEchoes(db, charId, readEchoes(db, charId).filter((e) => e.id !== p.echoId));
+    } else if (type === 'echo_used') {
+      const charId = String(p.characterId);
+      writeEchoes(
+        db,
+        charId,
+        readEchoes(db, charId).map((e) => (e.id === p.echoId ? { ...e, used: false } : e)),
+      );
+      const stmt = db.prepare('UPDATE events SET invalidated = 0 WHERE id = ?');
+      for (const id of Array.isArray(p.invalidatedEventIds) ? (p.invalidatedEventIds as string[]) : []) stmt.run(id);
+    }
+  }
+}
+
 export function invalidateEventsByAiTurn(
   db: DatabaseSync,
   sessionId: string,
   aiTurnId: string,
 ): number {
-  const rows = db
-    .prepare(
-      'SELECT id, payload_json FROM events WHERE session_id = ? AND invalidated = 0',
-    )
-    .all(sessionId) as unknown as Array<{ id: string; payload_json: string }>;
-  let count = 0;
+  const targets = getActiveEvents(db, sessionId).filter((e) => e.payload.aiTurnId === aiTurnId);
+  revertSideEffects(db, sessionId, targets);
   const stmt = db.prepare('UPDATE events SET invalidated = 1 WHERE id = ?');
-  for (const row of rows) {
-    try {
-      const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
-      if (payload.aiTurnId === aiTurnId) {
-        stmt.run(row.id);
-        count++;
-      }
-    } catch {
-      // 不正なJSONは無視する
-    }
-  }
-  return count;
+  for (const ev of targets) stmt.run(ev.id);
+  return targets.length;
 }
 
 export function rebuildSessionState(db: DatabaseSync, sessionId: string): RebuiltSessionState {
@@ -240,6 +390,10 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
 
   const events = getActiveEvents(db, sessionId);
   const pendingMap = new Map<string, PendingCheck>();
+  const pendingEchoes = new Map<string, PendingEcho>();
+  const dropEchoesOf = (characterId: unknown): void => {
+    for (const e of pendingEchoes.values()) if (e.characterId === characterId) pendingEchoes.delete(e.checkId);
+  };
   const declaredSet = new Set<string>();
   const revealedHandouts: RevealedHandoutView[] = [];
   let pendingApproval: PendingApproval | null = null;
@@ -256,11 +410,14 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
     if (ev.type === 'chat') {
       if (p.kind === 'action' && typeof p.playerId === 'string') {
         declaredSet.add(p.playerId);
+        if (round) round.state = takeTurn(round.state, 'act', String(p.characterId)) ?? round.state;
       }
     } else if (ev.type === 'dl_narration' && p.isRuleAnswer === true) {
       // \u30eb\u30fc\u30eb\u8cea\u554f\u3078\u306e\u56de\u7b54\u306f\u9032\u884c\u4e2d\u306e\u884c\u52d5\u5ba3\u8a00\u3084\u767a\u8a71\u8005\u3092\u5909\u3048\u306a\u3044
     } else if (ev.type === 'dl_narration') {
       declaredSet.clear();
+      pendingEchoes.clear();
+      if (round && currentTurnId(round.state) === null) round.state = advanceRound(round.state);
       stopped = false;
       if (typeof p.sceneTitle === 'string' && p.sceneTitle.trim()) {
         sceneTitle = p.sceneTitle.trim();
@@ -284,6 +441,21 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
       });
     } else if (ev.type === 'check_cancelled' && typeof p.checkId === 'string') {
       pendingMap.delete(p.checkId);
+    } else if (ev.type === 'echo_used' && typeof p.characterId === 'string') {
+      const check = pendingMap.get(String(p.checkId ?? ''));
+      if (p.effect === 'harmony' && check) check.harmonyApplied = true;
+      if (p.effect === 'echo') {
+        pendingEchoes.delete(String(p.checkId));
+        if (check && p.npcResult) check.npcResult = p.npcResult as CheckResult;
+      }
+      const cur = charStates[p.characterId];
+      if (p.effect === 'noise_gate' && cur && typeof p.newResonanceLevel === 'number') {
+        const conditions: Condition[] = cur.conditions.filter((c) => c !== '逸脱');
+        if (p.newResonanceLevel >= 10) conditions.push('逸脱');
+        charStates[p.characterId] = { ...cur, resonanceLevel: p.newResonanceLevel, conditions };
+      }
+    } else if (ev.type === 'echo_declined') {
+      pendingEchoes.delete(String(p.checkId));
     } else if (ev.type === 'dl_narration_pending') {
       pendingApproval = {
         eventId: ev.id,
@@ -298,15 +470,30 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
         pendingApproval = null;
       }
     } else if (ev.type === 'round_started') {
+      const participants = (Array.isArray(p.order) ? (p.order as RoundParticipant[]) : []).map((o) => ({
+        ...o,
+        state: 'active' as const,
+      }));
       round = {
         active: true,
         initiativeAbility: String(p.initiativeAbility ?? ''),
         plusSkillName: typeof p.plusSkillName === 'string' ? p.plusSkillName : null,
         endCondition: String(p.endCondition ?? ''),
-        order: Array.isArray(p.order)
-          ? (p.order as RoundView['order'])
-          : [],
+        state: {
+          round: 1,
+          initiativeAbility: String(p.initiativeAbility ?? '') as AbilityKey,
+          plusSkillId: null,
+          participants,
+          turnOrder: participants.map((o) => o.id),
+          waitingOrder: [],
+          currentIndex: 0,
+          ended: false,
+        },
+        currentId: null,
       };
+    } else if (ev.type === 'round_turn') {
+      // 描写の作り直しで前提が変わった操作は無視する
+      if (round) round.state = takeTurn(round.state, p.action as RoundTurnAction, String(p.characterId)) ?? round.state;
     } else if (ev.type === 'round_ended') {
       round = null;
     } else if (ev.type === 'handout_revealed') {
@@ -317,7 +504,17 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
         seq: ev.seq,
       });
     } else if (ev.type === 'check_rolled' && typeof p.checkId === 'string') {
+      const rolledCheck = pendingMap.get(p.checkId);
       pendingMap.delete(p.checkId);
+      dropEchoesOf(p.characterId);
+      if (p.echoAvailable && rolledCheck) {
+        pendingEchoes.set(p.checkId, {
+          checkId: p.checkId,
+          playerId: rolledCheck.targetPlayerId,
+          characterId: rolledCheck.characterId,
+          characterName: rolledCheck.characterName,
+        });
+      }
       if (
         (p.kind === 'resonance' || p.kind === 'possession') &&
         typeof p.characterId === 'string' &&
@@ -356,6 +553,7 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
         }
       }
     } else if (ev.type === 'possession_surrender' && typeof p.characterId === 'string') {
+      dropEchoesOf(p.characterId);
       const cur = charStates[p.characterId];
       if (cur && !cur.conditions.includes('憑依')) {
         charStates[p.characterId] = {
@@ -407,6 +605,8 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
     }
   }
 
+  if (round) round.currentId = currentTurnId(round.state);
+
   db.prepare('DELETE FROM char_state WHERE session_id = ?').run(sessionId);
   const upsert = db.prepare(
     `INSERT INTO char_state (session_id, character_id, hp, mp, resonance_level, conditions_json, grit_level)
@@ -427,6 +627,7 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
   return {
     charStates,
     pendingChecks: [...pendingMap.values()],
+    pendingEchoes: [...pendingEchoes.values()],
     pendingApproval,
     round,
     revealedHandouts,
@@ -445,6 +646,7 @@ export function rewindSession(
 ): RebuiltSessionState {
   db.exec('BEGIN');
   try {
+    revertSideEffects(db, sessionId, getActiveEvents(db, sessionId).filter((e) => e.seq > targetSeq));
     db.prepare(
       'UPDATE events SET invalidated = 1 WHERE session_id = ? AND seq > ?',
     ).run(sessionId, targetSeq);
@@ -481,4 +683,6 @@ export type CheckRolledPayload = {
   isPossessionResistance?: boolean;
   opposedGroupId?: string;
   opposedOutcome?: string;
+  npcResult?: CheckResult;
+  echoAvailable?: boolean;
 };

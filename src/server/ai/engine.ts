@@ -85,6 +85,23 @@ export interface RunTurnOptions {
   ruleQuestion?: { playerName: string; characterName: string | null; text: string };
 }
 
+// 全員対象の共鳴判定やPC同士の対抗判定は、宣言した人の数だけ重複して返ることがある
+export function dedupeDecisions(decisions: readonly ValidatedGateDecision[]): ValidatedGateDecision[] {
+  const seen = new Set<string>();
+  const isNew = (key: string): boolean => !seen.has(key) && Boolean(seen.add(key));
+  return decisions.flatMap((d): ValidatedGateDecision[] => {
+    if (d.check === 'resonance') {
+      const targets = d.targets.filter((t) => isNew(`resonance:${d.emotion}:${t.characterId}`));
+      return targets.length > 0 ? [{ ...d, targets }] : [];
+    }
+    if (d.check === 'possession') return isNew(`possession:${d.emotion}:${d.target.characterId}`) ? [d] : [];
+    if (d.check === 'opposed' && d.a.pc && d.b.pc) {
+      return isNew(`opposed:${[d.a.pc.characterId, d.b.pc.characterId].sort().join(':')}`) ? [d] : [];
+    }
+    return [d];
+  });
+}
+
 export class AiDlEngine {
   private readonly db: DatabaseSync;
   private readonly onUpdate: (sessionId: string) => void;
@@ -215,6 +232,7 @@ export class AiDlEngine {
       members,
       memories,
       events,
+      round: rebuilt.round,
       contextLength,
       extraDirective: opts.extraDirective,
       softenStop: opts.softenStop,
@@ -415,18 +433,30 @@ export class AiDlEngine {
           opts,
           gatePreset.contextLength,
         );
-        const gateResult = await runGate(gatePreset, promptCtx);
-        if (this.disposed) return;
-        if (gateResult.fallbackWarning) {
-          appendEvent(
-            this.db,
-            sessionId,
-            'host_notice',
-            { message: gateResult.fallbackWarning },
-            session.host_player_id,
-          );
+        // 宣言した人ごとに確認する。宣言がなければ最後の発言について1回だけ確認する
+        const declarers = rebuildSessionState(this.db, sessionId).declarations.flatMap((id) => {
+          const m = members.find((x) => x.playerId === id);
+          return m ? [m.character?.name ?? m.displayName] : [];
+        });
+        const decisions: ValidatedGateDecision[] = [];
+        for (const target of declarers.length > 0 ? declarers : [undefined]) {
+          const gateResult = await runGate(gatePreset, promptCtx, target);
+          if (this.disposed) return;
+          if (gateResult.fallbackWarning) {
+            appendEvent(
+              this.db,
+              sessionId,
+              'host_notice',
+              { message: gateResult.fallbackWarning },
+              session.host_player_id,
+            );
+          }
+          decisions.push(gateResult.decision);
         }
-        const requested = this.emitCheckEventsFromGate(session, gateResult.decision, members, customSkills);
+        let requested = false;
+        for (const decision of dedupeDecisions(decisions)) {
+          if (this.emitCheckEventsFromGate(session, decision, members, customSkills)) requested = true;
+        }
         if (requested) {
           appendEvent(this.db, sessionId, 'declarations_cleared', { actorPlayerId: 'ai-dl' });
           return;

@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openDatabase } from '../db.ts';
-import { appendEvent } from '../events.ts';
+import { appendEvent, rebuildSessionState } from '../events.ts';
 import { decryptSecret, encryptSecret, maskLast4 } from './crypto.ts';
+import { dedupeDecisions } from './engine.ts';
 import { validateGateDecision, type GateValidationContext } from './gate.ts';
 import {
   detectSecretLeak,
@@ -10,7 +11,7 @@ import {
   parseNarrationOutput,
   stripTtsTags,
 } from './parser.ts';
-import type { PromptMember } from './prompt.ts';
+import { formatRoundDirective, type PromptMember } from './prompt.ts';
 import { executeNarrationTool, searchRuleData } from './tools.ts';
 
 function createSeededSession() {
@@ -172,6 +173,25 @@ test('validateGateDecision は5種別を受け入れ、不正値を拒否する'
   );
 });
 
+test('dedupeDecisions は宣言者ごとに重複した共鳴判定とPC同士の対抗判定をまとめる', () => {
+  const pc = (id: string) => ({ playerId: id, characterId: id, characterName: id });
+  const side = (id: string) => ({ isPc: true, pc: pc(id), skillId: 'undo', skillName: '＊運動' });
+  const resonance = (...ids: string[]) =>
+    ({ check: 'resonance', targets: ids.map(pc), strength: 5, increase: 1, emotion: '孤独' }) as const;
+  const skill = { check: 'skill', target: pc('a'), skillId: 'undo', skillName: '＊運動', diceBonus: 0, requiredSuccesses: 1 } as const;
+  assert.deepEqual(
+    dedupeDecisions([
+      resonance('a', 'b'),
+      resonance('b', 'c'),
+      resonance('a'),
+      { check: 'opposed', a: side('a'), b: side('b'), defender: 'b' },
+      { check: 'opposed', a: side('b'), b: side('a'), defender: 'a' },
+      skill,
+    ]),
+    [resonance('a', 'b'), resonance('c'), { check: 'opposed', a: side('a'), b: side('b'), defender: 'b' }, skill],
+  );
+});
+
 test('executeNarrationTool はダメージ・回復・MP・状態・ラウンド・秘密・公開・記憶・検索・終了を処理する', () => {
   const { db, member } = createSeededSession();
   const baseCtx = {
@@ -234,6 +254,13 @@ test('executeNarrationTool はダメージ・回復・MP・状態・ラウンド
     baseCtx,
   );
   assert.equal(roundStart.ok, true);
+  assert.equal(
+    executeNarrationTool({ id: '7b', name: 'start_round', rawArguments: '{}', args: { initiative_ability: '器用' } }, baseCtx).ok,
+    false,
+  );
+  const roundView = rebuildSessionState(db, 's1').round!;
+  assert.match(formatRoundDirective(roundView), /終了条件: 脱出.*次の手番の「佐倉 遥」/);
+  assert.match(formatRoundDirective({ ...roundView, currentId: null }), /敵やNPCの行動/);
   assert.equal(executeNarrationTool({ id: '8', name: 'end_round', rawArguments: '{}', args: {} }, baseCtx).ok, true);
 
   // 秘密・情報公開・記憶

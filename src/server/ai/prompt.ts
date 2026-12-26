@@ -12,7 +12,7 @@ import type {
   ResonanceEmotions,
   SkillDef,
 } from '../../rules/index.ts';
-import type { SessionEventRecord } from '../events.ts';
+import type { RoundView, SessionEventRecord } from '../events.ts';
 import type { ChatMessage } from './client.ts';
 import { stripTtsTags } from './parser.ts';
 
@@ -67,6 +67,7 @@ export interface PromptContext {
   members: PromptMember[];
   memories: PromptMemory[];
   events: SessionEventRecord[];
+  round?: RoundView | null;
   contextLength: number;
   extraDirective?: string;
   softenStop?: boolean;
@@ -242,6 +243,13 @@ export function formatEventForPrompt(ev: SessionEventRecord): string | null {
     }
     return `【判定結果】${who} 〈${String(p.skillName ?? '')}〉 出目:[${(r?.dice ?? []).join(',')}] 判定値:${r?.threshold ?? 0} 成功数:${r?.successes ?? 0}（${r?.outcomeLabel ?? ''}）`;
   }
+  if (ev.type === 'echo_used') {
+    const who = String(p.characterName ?? '');
+    if (p.effect === 'noise_gate') {
+      return `【残響効果】${who} ノイズゲート 共鳴Lv${String(p.previousResonanceLevel ?? '')}→${String(p.newResonanceLevel ?? '')}`;
+    }
+    return `【残響効果】${who} ${p.effect === 'echo' ? 'エコー（直前の判定を振り直す）' : 'ハーモニー（ダイス追加）'}`;
+  }
   if (ev.type === 'stat_adjusted') {
     return `【数値修正】${String(p.characterName ?? '')}: ${JSON.stringify(p.changes ?? {})} ${String(p.reason ?? '')}`;
   }
@@ -257,13 +265,30 @@ export function formatEventForPrompt(ev: SessionEventRecord): string | null {
   if (ev.type === 'round_started') {
     return `【ラウンド開始】能力値:${String(p.initiativeAbility ?? '')} 終了条件:${String(p.endCondition ?? '')}`;
   }
+  if (ev.type === 'round_turn') {
+    const label = p.action === 'wait' ? '待機' : p.action === 'focus' ? 'リアクション専念' : '行動を放棄';
+    return `【手番】${String(p.characterName ?? '')}: ${label}`;
+  }
   if (ev.type === 'round_ended') {
     return '【ラウンド終了】';
   }
   return null;
 }
 
-export function buildGateMessages(ctx: PromptContext): ChatMessage[] {
+export function formatRoundDirective(round: RoundView): string {
+  const { participants } = round.state;
+  const current = participants.find((p) => p.id === round.currentId);
+  const focused = participants.filter((p) => p.reactionFocus).map((p) => p.name);
+  return [
+    `【ラウンド進行】第${round.state.round}ラウンド。終了条件: ${round.endCondition}（満たしたら end_round を呼ぶ）。`,
+    current
+      ? `直前の行動の結果を描写し、次の手番の「${current.name}」だけに行動を求める。`
+      : `PC全員の手番が終わった。敵やNPCの行動を描写してから、次のラウンドの最初の手番の「${participants[0]?.name ?? ''}」だけに行動を求める。`,
+    focused.length > 0 ? `リアクション専念中: ${focused.join('、')}（回避回数+1、防御の軽減量は成功数×2）。` : '',
+  ].join('');
+}
+
+export function buildGateMessages(ctx: PromptContext, target?: string): ChatMessage[] {
   const pcNames = ctx.members.map((m) => m.character?.name).filter((n): n is string => Boolean(n));
   const npcNames = ctx.npcs.map((n) => n.name);
   // gate には秘匿ハンドアウトや秘密メッセージを渡さない（spec.md 6.6節）
@@ -283,7 +308,7 @@ export function buildGateMessages(ctx: PromptContext): ChatMessage[] {
   );
 
   const system = `あなたは『エモクロアTRPG』の判定係です。描写は書きません。
-会話の最後のPLの発言について、判定が要るかを決め、次のいずれかのJSONオブジェクトだけを出力します。前後に説明やコードフェンスを付けません。
+会話の最後のPLの発言（PCを指定されたときは、そのPCの最後の行動宣言）について、判定が要るかを決め、次のいずれかのJSONオブジェクトだけを出力します。前後に説明やコードフェンスを付けません。
 
 {"check":"none"}
 {"check":"skill","character":"PC名","skills":["技能名","代わりのベース技能"],"dice_bonus":0,"required_successes":1}
@@ -317,7 +342,7 @@ ${scenarioExcerpt ? `\n## シナリオ本文（判定条件の参照用）\n${sc
     { role: 'system', content: system },
     {
       role: 'user',
-      content: `${recentLogs.join('\n') || '（まだ発言がありません）'}\n\n最後のPLの発言について、判定のJSONオブジェクトだけを出力してください。`,
+      content: `${recentLogs.join('\n') || '（まだ発言がありません）'}\n\n${target ? `「${target}」の最後の行動宣言について、判定のJSONオブジェクトだけを出力してください。ほかのPCの行動は別に確認するので、対象にしません。` : '最後のPLの発言について、判定のJSONオブジェクトだけを出力してください。'}`,
     },
   ];
 }
@@ -344,6 +369,7 @@ export function buildNarrationMessages(ctx: PromptContext): ChatMessage[] {
   const rulesBlock = `## ルールの要点
 - 判定の要否とダイスはサーバーが処理するため、自分でダイスを振らず、判定値も計算しない
 - 直前の【判定結果】がある場合は、その結果に沿った描写だけを行う
+- 前回の【DL】のあとに行動宣言が複数ある場合は、全員分の結果を描写する
 - ファンブルやダメージ、MP消費、状態付与、秘密送信、情報公開、記憶すべき事実はツールで反映する
 - ${ctx.quickstart ? 'クイックスタート有効（ベース技能と〈∞共鳴〉のみで進行）' : '通常ルール'}${ctx.houseRules ? `\n- ハウスルール: ${ctx.houseRules}` : ''}`;
 
@@ -428,6 +454,9 @@ export function buildNarrationMessages(ctx: PromptContext): ChatMessage[] {
   if (ctx.extraDirective?.trim()) {
     directives.push(`【ホストからの追加指示】${ctx.extraDirective.trim()}`);
   }
+  if (ctx.round && !ctx.secretReplyTo && !ctx.ruleQuestion) {
+    directives.push(formatRoundDirective(ctx.round));
+  }
   if (ctx.softenStop) {
     directives.push(
       '【重要・配慮】直前の展開に対してストップが押されました。押した人の名前には触れず、直前の表現や展開を和らげて穏やかに言い直してください。',
@@ -448,8 +477,13 @@ export function buildNarrationMessages(ctx: PromptContext): ChatMessage[] {
     );
   }
 
+  // 開始前のルール質問しか記録がなければ、まだ物語は始まっていない
+  const started = ctx.events.some(
+    (ev) => ev.payload.kind !== 'rule_question' && ev.payload.isRuleAnswer !== true && formatEventForPrompt(ev),
+  );
+
   const userContent = [
-    selectedLogs.length > 0 ? `## 直近のログ\n${selectedLogs.join('\n')}` : '## 導入\nセッションを開始する最初の描写を書いてください。',
+    selectedLogs.length > 0 && (started || ctx.ruleQuestion) ? `## 直近のログ\n${selectedLogs.join('\n')}` : '## 導入\nセッションを開始する最初の描写を書いてください。',
     ...directives,
     '上記の流れに続けて、次のDLの発言を6.2節のJSONオブジェクトだけで出力してください。',
   ].join('\n\n');

@@ -308,6 +308,8 @@ test('AI-DL E2E: プリセット・接続テスト・gate再試行・ツール�
   await Promise.all([hostWs.open(), plWs.open()]);
   await Promise.all([hostWs.next(), plWs.next()]);
 
+  app.db.prepare("UPDATE sessions SET state = 'playing' WHERE id = ?").run(roomId);
+
   // 1) gate 1回目不正JSON -> 2回目 skill -> 判定待ち
   let gateCalls = 0;
   mock.setHandler((body) => {
@@ -511,6 +513,23 @@ test('AI-DL E2E: チャット送信でAI-DLへ渡り、生成中は受け付け�
   };
   const hasText = (m: JsonObj, text: string) => m.type === 'snapshot' && JSON.stringify((m.snapshot as JsonObj).events).includes(text);
 
+  // 開始前はルール質問だけに答える。開始すると、質問のログを渡さずに最初の描写を書かせる
+  mock.setHandler((body) => {
+    const user = String((body.messages as JsonObj[]).at(-1)?.content ?? '');
+    const text = user.includes('ルール質問への回答') ? '開始前の回答です。' : user.includes('## 導入') ? '最初の描写です。' : '想定外です。';
+    return { content: JSON.stringify({ segments: [{ speaker: 'narration', text }] }) };
+  });
+  pl1Ws.send({ type: 'chat', kind: 'action', text: '早すぎる行動' });
+  assert.match(String((await pl1Ws.next((m) => m.type === 'error')).message), /開始前/);
+  pl1Ws.send({ type: 'chat', kind: 'rule_question', text: '判定とは？' });
+  await pl1Ws.next((m) => hasText(m, '開始前の回答です。'));
+  await waitIdle();
+  pl1Ws.send({ type: 'start_session' });
+  assert.match(String((await pl1Ws.next((m) => m.type === 'error')).message), /ホスト/);
+  hostWs.send({ type: 'start_session' });
+  await pl1Ws.next((m) => hasText(m, '最初の描写です。'));
+  await waitIdle();
+
   mock.setHandler((body) => {
     const msgs = body.messages as JsonObj[];
     const sys = String((msgs[0] ?? {}).content ?? '');
@@ -529,10 +548,37 @@ test('AI-DL E2E: チャット送信でAI-DLへ渡り、生成中は受け付け�
   await sleep(200);
   assert.equal(mock.requests.length, before);
 
-  // 2人中1人の行動宣言でも即座にAI-DLへ渡る
+  // 全員の行動宣言がそろうまで待ち、ホスト以外の「進める」でも先へ進む
+  pl2Ws.send({ type: 'proceed' });
+  assert.match(String((await pl2Ws.next((m) => m.type === 'error')).message), /行動宣言がまだ/);
   pl1Ws.send({ type: 'chat', kind: 'action', text: '扉を調べます' });
+  await pl2Ws.next((m) => m.type === 'snapshot' && (m.snapshot as JsonObj).declarationCount === 1);
+  await sleep(200);
+  assert.equal(mock.requests.length, before);
+  pl2Ws.send({ type: 'proceed' });
   await pl2Ws.next((m) => hasText(m, '行動への描写です。'));
-  assert.ok(mock.requests.length > before);
+  await waitIdle();
+  assert.equal(mock.requests.length, before + 2);
+
+  // 全員そろうと自動で進み、宣言した人ごとに判定の要否が確認される
+  mock.setHandler((body) => {
+    const user = String((body.messages as JsonObj[]).at(-1)?.content ?? '');
+    const who = /「(.+?)」の最後の行動宣言について/.exec(user)?.[1];
+    if (who) return { content: JSON.stringify({ check: 'skill', character: who, skills: ['聞き耳'] }) };
+    return { content: '{"segments":[{"speaker":"narration","text":"全員分の描写です。"}]}' };
+  });
+  pl1Ws.send({ type: 'chat', kind: 'action', text: '右の部屋で耳を澄ます' });
+  await pl2Ws.next((m) => m.type === 'snapshot' && (m.snapshot as JsonObj).declarationCount === 1);
+  pl2Ws.send({ type: 'chat', kind: 'action', text: '左の部屋で耳を澄ます' });
+  const both = await pl1Ws.next((m) => m.type === 'snapshot' && ((m.snapshot as JsonObj).pendingChecks as JsonObj[]).length === 2);
+  const checks = (both.snapshot as JsonObj).pendingChecks as JsonObj[];
+  assert.deepEqual(checks.map((c) => c.characterName), ['佐倉 遥', '黒田 誠']);
+  await waitIdle();
+  pl1Ws.send({ type: 'chat', kind: 'action', text: '判定前の追加行動' });
+  assert.match(String((await pl1Ws.next((m) => m.type === 'error')).message), /前の行動/);
+  pl1Ws.send({ type: 'roll_check', checkId: checks[0]!.checkId });
+  pl2Ws.send({ type: 'roll_check', checkId: checks[1]!.checkId });
+  await pl2Ws.next((m) => hasText(m, '全員分の描写です。'));
   await waitIdle();
 
   // AI-DL生成中はチャットを受け付けない
@@ -546,6 +592,7 @@ test('AI-DL E2E: チャット送信でAI-DLへ渡り、生成中は受け付け�
     return { content: '{"segments":[{"speaker":"narration","text":"遅い描写です。"}]}' };
   });
   pl1Ws.send({ type: 'chat', kind: 'action', text: '遅い描写' });
+  pl1Ws.send({ type: 'proceed' });
   await hostWs.next((m) => m.type === 'snapshot' && ((m.snapshot as JsonObj).aiStatus as JsonObj).busy === true);
   pl2Ws.send({ type: 'chat', kind: 'action', text: '生成中のRP' });
   const busyErr = await pl2Ws.next((m) => m.type === 'error');
@@ -583,6 +630,41 @@ test('AI-DL E2E: チャット送信でAI-DLへ渡り、生成中は受け付け�
     (e) => e.type === 'dl_narration' && (e.payload as JsonObj).isRuleAnswer === true,
   );
   assert.ok(ruleEv);
+  await waitIdle();
+
+  // 残響を持つPLが判定を振ると、エコーを使うか決めるまでAI-DLは描写しない
+  app.db.prepare('UPDATE characters SET echoes_json = ? WHERE id = ?').run(
+    JSON.stringify([{ id: 'e1', scenarioName: '架空の灯台', emotion: '孤独', used: false }]),
+    char1,
+  );
+  mock.setHandler(() => ({ content: '{"segments":[{"speaker":"narration","text":"判定後の描写です。"}]}' }));
+  const pendingId = ((ruleSnap.snapshot as JsonObj).pendingChecks as JsonObj[])[0]!.checkId;
+  const beforeRoll = mock.requests.length;
+  pl1Ws.send({ type: 'roll_check', checkId: pendingId });
+  await pl1Ws.next((m) => m.type === 'snapshot' && ((m.snapshot as JsonObj).pendingEchoes as JsonObj[]).length === 1);
+  await sleep(200);
+  assert.equal(mock.requests.length, beforeRoll);
+  pl1Ws.send({ type: 'decline_echo', checkId: pendingId });
+  await pl1Ws.next((m) => hasText(m, '判定後の描写です。'));
+  await waitIdle();
+
+  // 全員が手番を終えるまでAI-DLは描写せず、描写のあとに次のラウンドへ進む
+  mock.setHandler(() => ({ content: '{"segments":[{"speaker":"narration","text":"敵の行動です。"}]}' }));
+  const roundOf = (m: JsonObj) => (m.snapshot as JsonObj | undefined)?.round as { state: { round: number; participants: unknown[]; currentIndex: number } } | null | undefined;
+  hostWs.send({ type: 'start_round', ability: '身体', endCondition: '脱出' });
+  const pcCount = roundOf(await pl1Ws.next((m) => Boolean(roundOf(m))))!.state.participants.length;
+  assert.ok(pcCount >= 2);
+  const beforePass = mock.requests.length;
+  for (let i = 1; i < pcCount; i++) {
+    hostWs.send({ type: 'round_turn', action: 'pass' });
+    await pl1Ws.next((m) => roundOf(m)?.state.currentIndex === i);
+  }
+  await sleep(100);
+  assert.equal(mock.requests.length, beforePass);
+  hostWs.send({ type: 'round_turn', action: 'pass' });
+  const nextRound = await pl1Ws.next((m) => hasText(m, '敵の行動です。'));
+  assert.equal(roundOf(nextRound)!.state.round, 2);
+  assert.match(String((mock.requests.at(-1) as unknown as { messages: JsonObj[] }).messages.at(-1)!.content), /敵やNPCの行動/);
 
   hostWs.close();
   pl1Ws.close();

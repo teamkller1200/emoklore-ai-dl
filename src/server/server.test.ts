@@ -254,6 +254,9 @@ test('HTTP + WebSocket + SQLite 結合テスト', async (t) => {
     200,
   );
 
+  assert.equal((await api(baseUrl, `/api/rooms/${roomId}/join`, { method: 'POST', token: pl1Token, body: { checkOnly: true } })).status, 403);
+  app.db.prepare("UPDATE sessions SET state = 'playing' WHERE id = ?").run(roomId);
+
   // 参加前の確認・退室・ルーム削除
   const joinBody = { passphrase: 'secret-word', role: 'spectator' };
   assert.equal((await api(baseUrl, `/api/rooms/${roomId}/join`, { method: 'POST', token: pl1Token, body: { passphrase: 'wrong', checkOnly: true } })).status, 403);
@@ -502,4 +505,182 @@ test('exportSessionLog applies message kind classes in HTML and keeps TXT plain'
   assert.match(txtAll, /水無瀬 灯（ルール質問）: 共鳴判定の目標値は？/);
   assert.match(txtAll, /\[秘密\] 水無瀬 灯（DLへ秘密）: 懐中電灯を隠す/);
   assert.match(txtAll, /\[秘密\] DL -> 水無瀬 灯: 足音が一つ多い/);
+});
+
+test('合言葉なしのルーム、セッション開始、残響効果、ロスト', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'emoklore-echo-'));
+  const scenarioCatalogDir = join(dir, 'scenarios');
+  mkdirSync(scenarioCatalogDir, { recursive: true });
+  writeFileSync(
+    join(scenarioCatalogDir, 's.json'),
+    JSON.stringify({
+      schemaVersion: 1, id: 's', title: '架空の灯台', summary: '', body: '本文', publicHandout: '', secretHandouts: {},
+      npcs: [], mysteries: [], customSkills: [], licenseNote: '',
+    }),
+  );
+  const app = createAppServer({ dbPath: join(dir, 't.sqlite'), uploadsDir: join(dir, 'uploads'), scenarioCatalogDir });
+  await new Promise<void>((res) => app.server.listen(0, '127.0.0.1', () => res()));
+  const port = (app.server.address() as AddressInfo).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  t.after(async () => {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const register = async (displayName: string) => {
+    const res = await api(baseUrl, '/api/players', { method: 'POST', body: { displayName } });
+    return { token: res.data.token as string, id: (res.data.player as JsonObj).id as string };
+  };
+  const host = await register('ホスト');
+  const pl = await register('PL');
+  const echo = (scenarioName: string) => ({ scenarioName, emotion: '孤独', used: false });
+  const created = await api(baseUrl, '/api/characters/import', {
+    method: 'POST',
+    token: pl.token,
+    body: {
+      character: {
+        name: '佐倉 遥',
+        abilities: { 身体: 3, 器用: 4, 精神: 4, 五感: 5, 知力: 4, 魅力: 3, 社会: 2, 運勢: 4 },
+        skills: [{ skillId: 'kikimimi', level: 1 }, { skillId: 'kyomei', level: 2 }],
+        emotions: { surface: '好奇心', back: '不安', roots: '孤独' },
+        echoes: [echo('一'), echo('二'), echo('三')],
+      },
+    },
+  });
+  const char = created.data.character as JsonObj;
+  const charId = char.id as string;
+  const echoIds = (char.echoes as JsonObj[]).map((e) => e.id);
+
+  const room = await api(baseUrl, '/api/rooms', { method: 'POST', token: host.token, body: { title: '合言葉なし', scenarioId: 's' } });
+  assert.equal(room.status, 201);
+  const roomId = room.data.roomId as string;
+  assert.equal((await api(baseUrl, `/api/rooms/${roomId}/join`, { method: 'POST', token: pl.token, body: { characterId: charId } })).status, 200);
+
+  const hostWs = new WsClient(`ws://127.0.0.1:${port}/ws?roomId=${roomId}&token=${host.token}`);
+  const plWs = new WsClient(`ws://127.0.0.1:${port}/ws?roomId=${roomId}&token=${pl.token}`);
+  await Promise.all([hostWs.open(), plWs.open()]);
+  await Promise.all([hostWs.next(), plWs.next()]);
+
+  // 操作の結果をPL側で受け取る。エラーは操作した側だけに届く
+  const act = async (ws: WsClient, msg: JsonObj): Promise<JsonObj> => {
+    ws.send(msg);
+    const got = (await plWs.next((m) => m.type === 'snapshot')).snapshot as JsonObj;
+    return got;
+  };
+  const fail = async (ws: WsClient, msg: JsonObj, re: RegExp) => {
+    ws.send(msg);
+    assert.match(String((await ws.next((m) => m.type === 'error')).message), re);
+  };
+  const self = (snap: JsonObj) => (snap.members as JsonObj[]).find((m) => m.playerId === pl.id)!.character as JsonObj;
+  const usedIds = (snap: JsonObj) => (self(snap).echoes as JsonObj[]).filter((e) => e.used).map((e) => e.id);
+  const lastRoll = (snap: JsonObj) => (snap.events as JsonObj[]).findLast((e) => e.type === 'check_rolled')!.payload as JsonObj;
+  const pendings = (snap: JsonObj) => snap.pendingChecks as JsonObj[];
+
+  // 開始前はルール質問だけ送れる
+  await fail(plWs, { type: 'chat', kind: 'action', text: '扉を開ける' }, /開始前/);
+  await act(plWs, { type: 'chat', kind: 'rule_question', text: '判定とは？' });
+  await fail(plWs, { type: 'start_session' }, /ホスト/);
+  const started = await act(hostWs, { type: 'start_session' });
+  assert.equal((started.session as JsonObj).state, 'playing');
+  await fail(hostWs, { type: 'start_session' }, /すでに/);
+  const startSeq = started.lastSeq as number;
+
+  // ハーモニーは本人だけが使え、選んだ残響が消費される
+  const requested = await act(hostWs, { type: 'request_check', kind: 'skill', targetPlayerId: pl.id, skillId: 'kikimimi' });
+  const checkId = pendings(requested)[0]!.checkId as string;
+  await fail(hostWs, { type: 'roll_check', checkId, useHarmony: true }, /本人/);
+  const rolled = await act(plWs, { type: 'roll_check', checkId, useHarmony: true, echoId: echoIds[1] });
+  assert.deepEqual(usedIds(rolled), [echoIds[1]]);
+  assert.equal((lastRoll(rolled).result as JsonObj).numDice, 3);
+  assert.equal((rolled.pendingEchoes as JsonObj[]).length, 1);
+
+  // エコーで判定待ちに戻り、振り直しでもハーモニーのダイスが残る
+  await fail(hostWs, { type: 'use_echo', checkId }, /本人/);
+  const undone = await act(plWs, { type: 'use_echo', checkId });
+  assert.equal(pendings(undone).length, 1);
+  assert.equal((undone.events as JsonObj[]).some((e) => e.type === 'check_rolled'), false);
+  const rerolled = await act(plWs, { type: 'roll_check', checkId });
+  assert.equal((lastRoll(rerolled).result as JsonObj).numDice, 3);
+  assert.deepEqual(usedIds(rerolled), [echoIds[0], echoIds[1]]);
+  assert.equal(((await act(plWs, { type: 'decline_echo', checkId })).pendingEchoes as JsonObj[]).length, 0);
+  await fail(plWs, { type: 'use_echo', checkId }, /直後/);
+
+  // エコーより前まで巻き戻すと、元の判定結果が戻り、エコーの分だけ未使用に戻る
+  const rewound = await act(hostWs, { type: 'rewind', targetSeq: rolled.lastSeq });
+  assert.deepEqual(lastRoll(rewound), lastRoll(rolled));
+  assert.deepEqual(usedIds(rewound), [echoIds[1]]);
+  await act(plWs, { type: 'decline_echo', checkId });
+
+  // ノイズゲートで逸脱が解ける
+  await act(hostWs, { type: 'adjust_stat', characterId: charId, changes: { resonanceLevel: 10 } });
+  const gated = self(await act(plWs, { type: 'use_noise_gate' })).state as JsonObj;
+  assert.ok((gated.resonanceLevel as number) >= 7 && (gated.resonanceLevel as number) <= 9);
+  assert.deepEqual(gated.conditions, []);
+  await act(plWs, { type: 'use_noise_gate' });
+  await fail(plWs, { type: 'use_noise_gate' }, /未使用/);
+
+  // 憑依判定をエコーで振り直すと、続けて出た抵抗判定の依頼と共鳴レベルの上昇も取り消される
+  app.db.prepare('UPDATE characters SET echoes_json = ? WHERE id = ?').run(JSON.stringify([{ id: 'p', ...echo('四') }]), charId);
+  await act(hostWs, { type: 'adjust_stat', characterId: charId, changes: { resonanceLevel: 9 } });
+  let snap = await act(hostWs, { type: 'request_check', kind: 'possession', targetPlayerId: pl.id, strength: 9, emotion: '孤独' });
+  const posId = pendings(snap)[0]!.checkId as string;
+  await act(plWs, { type: 'roll_check', checkId: posId });
+  snap = await act(plWs, { type: 'use_echo', checkId: posId });
+  assert.deepEqual(pendings(snap).map((c) => c.checkId), [posId]);
+  assert.equal((self(snap).state as JsonObj).resonanceLevel, 9);
+
+  // 最初まで巻き戻すと、開始前の状態へ戻る
+  snap = await act(hostWs, { type: 'rewind', targetSeq: startSeq - 1 });
+  assert.equal((snap.session as JsonObj).state, 'prep');
+  await act(hostWs, { type: 'start_session' });
+
+  // ラウンド進行: 手番のPCだけが行動でき、描写のあとに次のラウンドへ進む
+  const roundOf = (s: JsonObj) => s.round as { currentId: string | null; state: { round: number; participants: JsonObj[] } } | null;
+  await fail(plWs, { type: 'start_round', ability: '身体' }, /ホスト/);
+  snap = await act(hostWs, { type: 'start_round', ability: '身体', endCondition: '脱出' });
+  assert.equal(roundOf(snap)!.currentId, charId);
+  await fail(hostWs, { type: 'start_round', ability: '身体' }, /すでに/);
+  await fail(hostWs, { type: 'chat', kind: 'action', text: '割り込む' }, /佐倉 遥の手番/);
+  await act(plWs, { type: 'round_turn', action: 'wait' });
+  await fail(plWs, { type: 'round_turn', action: 'wait' }, /できません/);
+  await fail(plWs, { type: 'round_turn', action: 'focus' }, /できません/);
+  const beforeAct = snap.lastSeq;
+  snap = await act(plWs, { type: 'chat', kind: 'action', text: '殴る' });
+  assert.equal(roundOf(snap)!.currentId, null);
+  await fail(plWs, { type: 'chat', kind: 'action', text: 'もう一度殴る' }, /描写を待って/);
+  snap = await act(hostWs, { type: 'dl_narration', segments: [{ speaker: 'narration', text: '敵が反撃する。' }] });
+  assert.equal(roundOf(snap)!.state.round, 2);
+  assert.equal(roundOf(snap)!.currentId, charId);
+  snap = await act(plWs, { type: 'round_turn', action: 'focus' });
+  assert.equal(roundOf(snap)!.state.participants[0]!.maxEvasions, 2);
+  // 判定が残っている間は手番を進められない
+  await act(hostWs, { type: 'dl_narration', segments: [{ speaker: 'narration', text: '次のラウンド。' }] });
+  snap = await act(hostWs, { type: 'request_check', kind: 'skill', targetPlayerId: pl.id, skillId: 'kikimimi' });
+  await fail(plWs, { type: 'chat', kind: 'action', text: '進む' }, /前の行動/);
+  await act(hostWs, { type: 'cancel_check', checkId: pendings(snap)[0]!.checkId });
+  // 巻き戻すと手番も戻る
+  snap = await act(hostWs, { type: 'rewind', targetSeq: beforeAct });
+  assert.deepEqual([roundOf(snap)!.state.round, roundOf(snap)!.currentId], [1, charId]);
+  assert.equal(roundOf(await act(hostWs, { type: 'end_round' })), null);
+
+  // 逸脱したまま終わるとロストになり、参加できず、残響も得られない。終了を取り消すと元に戻る
+  await act(hostWs, { type: 'adjust_stat', characterId: charId, changes: { resonanceLevel: 10 } });
+  await fail(plWs, { type: 'gain_echo', scenarioName: '架空の灯台', emotion: '孤独' }, /終了後/);
+  snap = await act(hostWs, { type: 'update_session_state', state: 'ended' });
+  assert.equal(self(snap).status, 'lost');
+  await fail(plWs, { type: 'gain_echo', scenarioName: '架空の灯台', emotion: '孤独' }, /生還/);
+  const lostJoin = await api(baseUrl, '/api/rooms', { method: 'POST', token: pl.token, body: { title: '次の卓', scenarioId: 's', characterId: charId } });
+  assert.equal(lostJoin.status, 400);
+  snap = await act(hostWs, { type: 'update_session_state', state: 'playing' });
+  assert.equal(self(snap).status, 'active');
+
+  // 生還すると残響を1つだけ得る
+  await act(hostWs, { type: 'adjust_stat', characterId: charId, changes: { resonanceLevel: 3 } });
+  await act(hostWs, { type: 'update_session_state', state: 'ended' });
+  const count = (self(await act(plWs, { type: 'gain_echo', scenarioName: '架空の灯台', emotion: '孤独' })).echoes as JsonObj[]).length;
+  assert.equal(count, 2);
+  await fail(plWs, { type: 'gain_echo', scenarioName: '架空の灯台', emotion: '孤独' }, /記入済み/);
+
+  hostWs.close();
+  plWs.close();
 });

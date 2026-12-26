@@ -7,6 +7,7 @@ import {
   createRound,
   currentTurnId,
   endRound,
+  takeTurn,
   useEvasion,
   waitTurn,
 } from './round.ts';
@@ -68,4 +69,26 @@ test('待機はラウンド末尾でイニシアチブ昇順になり、リア�
   assert.deepEqual(r2.turnOrder, ['fast', 'guard', 'mid']);
   assert.equal(r2.participants.find((p) => p.id === 'mid')!.remainingEvasions, 2);
   assert.equal(currentTurnId(endRound(r2)), null);
+});
+
+test('takeTurn: 手番以外・開始後の専念・2回目の待機は null になる', () => {
+  const start = createRound(
+    [
+      { id: 'a', name: 'A', initiative: 7 },
+      { id: 'b', name: 'B', initiative: 5 },
+    ],
+    { initiativeAbility: '身体' },
+  );
+  assert.equal(takeTurn(start, 'act', 'b'), null);
+  const focused = takeTurn(start, 'focus', 'b')!;
+  assert.deepEqual(focused.turnOrder, ['a']);
+  assert.equal(focused.participants.find((p) => p.id === 'b')!.maxEvasions, 2);
+  assert.equal(takeTurn(focused, 'focus', 'b'), null);
+  const waited = takeTurn(start, 'wait', 'a')!;
+  assert.equal(currentTurnId(waited), 'b');
+  assert.equal(takeTurn(waited, 'focus', 'b'), null);
+  const last = takeTurn(waited, 'act', 'b')!;
+  assert.equal(currentTurnId(last), 'a');
+  assert.equal(takeTurn(last, 'wait', 'a'), null);
+  assert.equal(currentTurnId(takeTurn(last, 'pass', 'a')!), null);
 });

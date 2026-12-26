@@ -227,6 +227,7 @@ export function validateGateDecision(
 export async function runGate(
   config: LlmRuntimeConfig,
   promptCtx: PromptContext,
+  target?: string,
 ): Promise<{ decision: ValidatedGateDecision; fallbackWarning?: string; attempts: number }> {
   const validationCtx: GateValidationContext = {
     pcs: promptCtx.members
@@ -240,7 +241,7 @@ export async function runGate(
     customSkills: promptCtx.customSkills,
   };
 
-  const baseMessages = buildGateMessages(promptCtx);
+  const baseMessages = buildGateMessages(promptCtx, target);
   let lastError = '';
 
   // 検証エラー時はエラー内容を添えて1回だけ再リクエストする（spec.md 6.6節）

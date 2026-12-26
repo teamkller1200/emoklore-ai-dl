@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ALLOCATABLE_ABILITIES,
   DEFAULT_SKILLS,
   EMOTIONS,
   calcSkillThreshold,
@@ -35,6 +36,13 @@ interface SessionViewProps {
 }
 
 const MEMBER_COLORS = ['#e5b45a', '#6fb3d9', '#8fcf8a', '#d98be0', '#f0a04b'];
+const TURN_STATE_LABELS = {
+  active: '',
+  acted: '行動済み',
+  waiting: '待機',
+  passed: '放棄',
+  reaction_focus: 'リアクション専念',
+};
 const ALL_CONDITIONS: Condition[] = ['気絶', '失神', '心肺停止', '死亡', '逸脱', '憑依'];
 
 type ChatKind = 'action' | 'secret_to_dl' | 'rule_question';
@@ -89,7 +97,7 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
   const [notice, setNotice] = useState('');
   const [volume, setVolume] = useState(70);
   const [hostOpen, setHostOpen] = useState(false);
-  const [hostTab, setHostTab] = useState<'ai' | 'narration' | 'check' | 'stat' | 'prep' | 'memory' | 'rewind' | 'manage'>('ai');
+  const [hostTab, setHostTab] = useState<'ai' | 'narration' | 'check' | 'round' | 'stat' | 'prep' | 'memory' | 'rewind' | 'manage'>('ai');
   const [llmPresets, setLlmPresets] = useState<LlmPresetView[]>([]);
 
   // インライン描写編集・秘密漏れ確認編集
@@ -129,6 +137,12 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
   const [msgKind, setMsgKind] = useState<ChatKind>('action');
   const [msgText, setMsgText] = useState('');
   const [useHarmony, setUseHarmony] = useState(false);
+  const [echoId, setEchoId] = useState('');
+  const [closedRollId, setClosedRollId] = useState<string | null>(null);
+
+  // 残響の記入（null の間は初期値としてルーム名を表示する）
+  const [echoScenario, setEchoScenario] = useState<string | null>(null);
+  const [echoEmotion, setEchoEmotion] = useState(EMOTIONS[0]?.name ?? '孤独');
 
   // ホスト操作: 描写
   const [narScene, setNarScene] = useState('');
@@ -148,6 +162,11 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
   const [reqEmotion, setReqEmotion] = useState(EMOTIONS[0]?.name ?? '孤独');
   const [reqReason, setReqReason] = useState('');
 
+  // ホスト操作: ラウンド
+  const [roundAbility, setRoundAbility] = useState('身体');
+  const [roundSkillId, setRoundSkillId] = useState('');
+  const [roundEnd, setRoundEnd] = useState('');
+
   // ホスト操作: 数値修正
   const [statCharId, setStatCharId] = useState('');
   const [statHp, setStatHp] = useState('');
@@ -165,6 +184,8 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
 
   const socketRef = useRef<{ send: (p: Record<string, unknown>) => void; close: () => void } | null>(null);
   const logEndRef = useRef<HTMLDivElement>(null);
+  // 送信が拒否されたときに文を残すため、ログに載るまで入力欄を消さない
+  const sentRef = useRef<{ text: string; seq: number } | null>(null);
 
   useEffect(() => {
     const token = getStoredToken();
@@ -176,9 +197,25 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
       onSnapshot: (snap) => {
         setSnapshot(snap);
         setError('');
+        const sent = sentRef.current;
+        if (
+          sent &&
+          snap.events.some(
+            (e) => e.seq > sent.seq && e.type === 'chat' && e.payload.playerId === snap.viewer.playerId && e.payload.text === sent.text,
+          )
+        ) {
+          sentRef.current = null;
+          setMsgText((cur) => (cur.trim() === sent.text ? '' : cur));
+        }
       },
-      onError: (msg) => setError(msg),
-      onStatus: (ok) => setConnected(ok),
+      onError: (msg) => {
+        sentRef.current = null;
+        setError(msg);
+      },
+      onStatus: (ok) => {
+        if (!ok) sentRef.current = null;
+        setConnected(ok);
+      },
       onRoomClosed: () => onExit(),
     });
     socketRef.current = conn;
@@ -257,6 +294,38 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
     ? [...snapshot.events].reverse().find((e) => e.type === 'check_rolled') ?? null
     : null;
 
+  const beforeStart = snapshot.session.state === 'prep' || snapshot.session.state === 'rules';
+  const chatKind: ChatKind = beforeStart ? 'rule_question' : msgKind;
+  const round = snapshot.round;
+  const turnName = round?.state.participants.find((p) => p.id === round.currentId)?.name ?? null;
+  const isMyTurn = round !== null && selfChar !== null && round.currentId === selfChar.id;
+  const canFocus =
+    round !== null &&
+    !isSpectator &&
+    round.state.participants.some((p) => p.id === selfChar?.id && p.state === 'active') &&
+    round.state.participants.every((p) => p.state === 'active' || p.state === 'reaction_focus');
+  const hasPending = snapshot.pendingChecks.length > 0 || snapshot.pendingEchoes.length > 0;
+  const waitingChecks = snapshot.aiConfig.aiDlEnabled && chatKind === 'action' && hasPending;
+  const canProceed =
+    snapshot.aiConfig.aiDlEnabled &&
+    snapshot.session.state === 'playing' &&
+    !hasPending &&
+    snapshot.members.some((m) => m.declared);
+  const turnBlocked = round !== null && chatKind === 'action' && !isMyTurn;
+  const unusedEchoes = selfChar?.echoes.filter((e) => !e.used) ?? [];
+  // 選んだ残響を使い終わったら、残っているうち最も古いものに戻す
+  const selectedEchoId = (unusedEchoes.find((e) => e.id === echoId) ?? unusedEchoes[0])?.id;
+  const canUseHarmony =
+    unusedEchoes.length > 0 &&
+    activePending?.targetPlayerId === snapshot.viewer.playerId &&
+    !activePending.harmonyApplied;
+  const canGainEcho =
+    snapshot.session.state === 'ended' &&
+    !isSpectator &&
+    selfChar !== null &&
+    !selfState?.conditions.some((c) => c === '死亡' || c === '逸脱') &&
+    !snapshot.events.some((e) => e.type === 'echo_gained' && e.payload.characterId === selfChar.id);
+
   const secretMessages = snapshot.events.filter((e) => e.type === 'dl_secret');
   const lastNarrationId = [...snapshot.events].reverse().find((e) => e.type === 'dl_narration')?.id ?? null;
   const lastPossessionNeedingSurrender = [...snapshot.events]
@@ -282,9 +351,10 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
 
   const handleChatSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (snapshot.aiStatus.busy || !msgText.trim()) return;
-    send({ type: 'chat', kind: msgKind, text: msgText.trim() });
-    setMsgText('');
+    const text = msgText.trim();
+    if (snapshot.aiStatus.busy || turnBlocked || waitingChecks || sentRef.current || !text) return;
+    sentRef.current = { text, seq: snapshot.lastSeq };
+    send({ type: 'chat', kind: chatKind, text });
   };
 
   const handleCopyRoomId = async () => {
@@ -516,6 +586,27 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
       );
     }
 
+    if (ev.type === 'echo_used') {
+      return (
+        <div key={ev.id} className="stat-log-card">
+          残響効果 {String(p.characterName ?? '')}:{' '}
+          {p.effect === 'noise_gate'
+            ? `ノイズゲート（1D3=${String(p.roll ?? '')}） 〈∞共鳴〉${String(p.previousResonanceLevel ?? '')} → ${String(p.newResonanceLevel ?? '')}`
+            : p.effect === 'echo'
+              ? `エコー（成功数${(p.previousResult as { successes?: number } | undefined)?.successes ?? 0}の判定を振り直す）`
+              : 'ハーモニー（ダイス追加）'}
+        </div>
+      );
+    }
+
+    if (ev.type === 'echo_gained') {
+      return (
+        <div key={ev.id} className="stat-log-card">
+          {String(p.characterName ?? '')} は［∞残響］を得た: {String(p.scenarioName ?? '')}／{String(p.emotion ?? '')}
+        </div>
+      );
+    }
+
     if (ev.type === 'stop_signal') {
       return (
         <div key={ev.id} className="stop-banner">
@@ -618,13 +709,51 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
             })}
           </div>
 
-          {snapshot.round?.active && (
-            <div className="round-banner">
-              <b style={{ color: 'var(--gold)' }}>ラウンド進行中</b>
-              <span>基準: {snapshot.round.initiativeAbility}{snapshot.round.plusSkillName ? `＋〈${snapshot.round.plusSkillName}〉` : ''}</span>
-              <span>終了条件: {snapshot.round.endCondition}</span>
-              <span>行動順: {snapshot.round.order.map((o) => `${o.name}(${o.initiative})`).join(' → ')}</span>
-            </div>
+          {round && (
+            <section aria-label="ラウンド進行" className="round-banner">
+              <b style={{ color: 'var(--gold)' }}>第{round.state.round}ラウンド</b>
+              <span>基準: {round.initiativeAbility}{round.plusSkillName ? `＋〈${round.plusSkillName}〉` : ''}</span>
+              {isHost && <span>終了条件: {round.endCondition}</span>}
+              <ol className="turn-order">
+                {[
+                  ...round.state.turnOrder,
+                  ...round.state.waitingOrder,
+                  ...round.state.participants.filter((p) => p.reactionFocus).map((p) => p.id),
+                ].map((id) => {
+                  const p = round.state.participants.find((x) => x.id === id)!;
+                  const isCurrent = id === round.currentId;
+                  const label = isCurrent ? '手番' : TURN_STATE_LABELS[p.state];
+                  return (
+                    <li key={id} className={isCurrent ? 'current' : ''} aria-current={isCurrent ? 'step' : undefined}>
+                      {p.name}（{p.initiative}）{label && ` ${label}`}
+                    </li>
+                  );
+                })}
+              </ol>
+              {!turnName && <span>全員の手番が終わりました。DLの描写のあと、次のラウンドへ進みます。</span>}
+              {turnName && (isMyTurn || isHost) && (
+                <>
+                  {round.state.currentIndex < round.state.turnOrder.length && (
+                    <button className="btn" type="button" disabled={snapshot.aiStatus.busy} onClick={() => send({ type: 'round_turn', action: 'wait' })}>
+                      {isMyTurn ? '待機する' : `${turnName}を待機にする`}
+                    </button>
+                  )}
+                  <button className="btn" type="button" disabled={snapshot.aiStatus.busy} onClick={() => send({ type: 'round_turn', action: 'pass' })}>
+                    {isMyTurn ? '行動を放棄する' : `${turnName}の手番を飛ばす`}
+                  </button>
+                </>
+              )}
+              {canFocus && (
+                <button className="btn" type="button" disabled={snapshot.aiStatus.busy} onClick={() => send({ type: 'round_turn', action: 'focus' })}>
+                  リアクションに専念する
+                </button>
+              )}
+              {isHost && (
+                <button className="btn" type="button" disabled={snapshot.aiStatus.busy} onClick={() => send({ type: 'end_round' })}>
+                  ラウンド進行を終える
+                </button>
+              )}
+            </section>
           )}
 
           <section aria-label="メインログ" className="main-log">
@@ -699,6 +828,57 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
             </section>
           )}
 
+          {beforeStart && (
+            <section aria-label="セッション開始" className="check-panel">
+              <div style={{ flex: '1 1 260px', fontSize: 14, color: 'var(--text-sub)' }}>
+                {isHost
+                  ? `参加者がそろったら開始してください。${snapshot.aiConfig.aiDlEnabled ? 'AI-DLが最初の描写をします。' : ''}`
+                  : 'ホストがセッションを開始するのを待っています。'}
+              </div>
+              {isHost && (
+                <button
+                  className="btn btn-gold"
+                  type="button"
+                  disabled={snapshot.aiStatus.busy}
+                  onClick={() => send({ type: 'start_session' })}
+                >
+                  セッション開始
+                </button>
+              )}
+            </section>
+          )}
+
+          {snapshot.pendingEchoes.map((pe) => {
+            const isSelf = pe.playerId === snapshot.viewer.playerId;
+            return (
+              <section key={pe.checkId} aria-label="エコーの確認" className="check-panel">
+                <div style={{ flex: '1 1 260px', fontSize: 14, color: 'var(--text-sub)' }}>
+                  {isSelf ? '［∞残響］を1つ使って、直前の判定を振り直せます。' : `${pe.characterName} がエコーを使うか選んでいます。`}
+                </div>
+                {isSelf && (
+                  <button
+                    className="btn btn-lilac"
+                    type="button"
+                    disabled={snapshot.aiStatus.busy || !selectedEchoId}
+                    onClick={() => send({ type: 'use_echo', checkId: pe.checkId, echoId: selectedEchoId })}
+                  >
+                    エコーで振り直す
+                  </button>
+                )}
+                {(isSelf || isHost) && (
+                  <button
+                    className="btn"
+                    type="button"
+                    disabled={snapshot.aiStatus.busy}
+                    onClick={() => send({ type: 'decline_echo', checkId: pe.checkId })}
+                  >
+                    使わずに進める
+                  </button>
+                )}
+              </section>
+            );
+          })}
+
           {activePending ? (
             <section aria-label="判定パネル" className="check-panel">
               <div style={{ flex: '1 1 260px' }}>
@@ -719,6 +899,7 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                   {activePending.reason || 'ダイスを振ってください'}
                   {activePending.diceBonus ? ` ／ ダイスボーナス ${activePending.diceBonus >= 0 ? '+' : ''}${activePending.diceBonus}` : ''}
                   {activePending.usedBaseSkill ? ' ／ ベース技能で代用' : ''}
+                  {activePending.harmonyApplied ? ' ／ ハーモニー適用済み' : ''}
                 </div>
                 {lastPossessionNeedingSurrender && resistancePendingForSelf?.checkId === activePending.checkId && selfChar && (
                   <button
@@ -749,16 +930,23 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                       className="btn btn-lilac"
                       type="button"
                       onClick={() => {
-                        send({ type: 'roll_check', checkId: activePending.checkId, useHarmony });
+                        send({
+                          type: 'roll_check',
+                          checkId: activePending.checkId,
+                          useHarmony: useHarmony && canUseHarmony,
+                          echoId: selectedEchoId,
+                        });
                         setUseHarmony(false);
                       }}
                     >
                       {activePending.targetPlayerId === snapshot.viewer.playerId ? 'ダイスを振る' : '代わりに振る（ホスト）'}
                     </button>
-                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: 'var(--text-sub)' }}>
-                      <input type="checkbox" checked={useHarmony} onChange={(e) => setUseHarmony(e.target.checked)} />
-                      ハーモニーを使う（ダイス追加）
-                    </label>
+                    {canUseHarmony && (
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: 'var(--text-sub)' }}>
+                        <input type="checkbox" checked={useHarmony} onChange={(e) => setUseHarmony(e.target.checked)} />
+                        ハーモニーを使う（ダイス追加、残響を1つ消費）
+                      </label>
+                    )}
                   </>
                 )}
                 {isHost && (
@@ -768,7 +956,7 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                 )}
               </div>
             </section>
-          ) : rolledPreview && rolledResult ? (
+          ) : rolledPreview && rolledResult && lastRolledEvent?.id !== closedRollId ? (
             <section aria-label="直前の判定結果" className="check-panel" style={{ borderColor: 'var(--sky)' }}>
               <div style={{ flex: '1 1 260px' }}>
                 <div style={{ fontSize: 12, color: 'var(--sky)', fontWeight: 700 }}>
@@ -794,6 +982,15 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                   成功数{rolledResult.successes} {rolledResult.outcomeLabel}
                 </div>
               </div>
+              <button
+                className="btn"
+                type="button"
+                aria-label="直前の判定を閉じる"
+                style={{ alignSelf: 'flex-start' }}
+                onClick={() => setClosedRollId(lastRolledEvent?.id ?? null)}
+              >
+                ×
+              </button>
             </section>
           ) : null}
 
@@ -805,8 +1002,9 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                 <label htmlFor="kind" style={{ position: 'absolute', left: -9999 }}>発言の種類</label>
                 <select
                   id="kind"
-                  className={`select composer-kind-${msgKind}`}
-                  value={msgKind}
+                  className={`select composer-kind-${chatKind}`}
+                  value={chatKind}
+                  disabled={beforeStart}
                   onChange={(e) => setMsgKind(normalizeChatKind(e.target.value))}
                 >
                   <option value="action" style={{ color: CHAT_KIND_META.action.colorVar }}>行動宣言</option>
@@ -816,17 +1014,32 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                 <label htmlFor="msg" style={{ position: 'absolute', left: -9999 }}>メッセージ</label>
                 <input
                   id="msg"
-                  className={`input composer-kind-${msgKind}`}
+                  className={`input composer-kind-${chatKind}`}
                   style={{ flex: '1 1 280px', fontSize: 16 }}
-                  placeholder={CHAT_KIND_META[msgKind].placeholder(selfChar?.name)}
+                  placeholder={CHAT_KIND_META[chatKind].placeholder(selfChar?.name)}
                   value={msgText}
                   onChange={(e) => setMsgText(e.target.value)}
                   disabled={snapshot.aiStatus.busy}
                 />
-                <button className="btn btn-white" type="submit" style={{ padding: '0 22px' }} disabled={snapshot.aiStatus.busy}>送る</button>
+                <button className="btn btn-white" type="submit" style={{ padding: '0 22px' }} disabled={snapshot.aiStatus.busy || turnBlocked || waitingChecks}>送る</button>
+                {canProceed && (
+                  <button className="btn btn-gold" type="button" disabled={snapshot.aiStatus.busy} onClick={() => send({ type: 'proceed' })}>
+                    進める
+                  </button>
+                )}
                 <div style={{ flexBasis: '100%', fontSize: 12, color: 'var(--text-muted)' }}>
                   {snapshot.aiStatus.busy
                     ? 'AI-DLが生成中です。終わるまでメッセージを送れません。'
+                    : beforeStart
+                    ? 'セッション開始前に送れるのはルール質問だけです。'
+                    : waitingChecks
+                    ? '判定が終わるまで、次の行動宣言は送れません。'
+                    : turnBlocked
+                    ? turnName ? `いまは${turnName}の手番です。行動宣言は自分の手番に送れます。` : '全員の手番が終わりました。DLの描写を待っています。'
+                    : round && chatKind === 'action'
+                    ? 'あなたの手番です。行動宣言を送ると手番が終わります。'
+                    : snapshot.aiConfig.aiDlEnabled && chatKind === 'action'
+                    ? `行動宣言 ${snapshot.declarationCount}/${snapshot.declarationTargetCount}人 ／ 全員そろうか、誰かが「進める」を押すと、AI-DLが描写します（ボイスチャットの会話は届きません）`
                     : snapshot.aiConfig.aiDlEnabled
                     ? '送ったメッセージはAI-DLへ渡ります（ボイスチャットの会話は届きません）'
                     : `行動宣言 ${snapshot.declarationCount}/${snapshot.declarationTargetCount}人 ／ 全員そろうとDLへ進みます（ボイスチャットの会話は届きません）`}
@@ -925,6 +1138,59 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                   .filter(Boolean)
                   .join(' ／ ') || 'ベース技能Lv1で判定します'}
               </div>
+              {unusedEchoes.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <label className="label">
+                    使う［∞残響］（未使用 {unusedEchoes.length}）
+                    <select className="select" value={selectedEchoId} onChange={(e) => setEchoId(e.target.value)}>
+                      {unusedEchoes.map((e) => (
+                        <option key={e.id} value={e.id}>{e.scenarioName}／{e.emotion}</option>
+                      ))}
+                    </select>
+                  </label>
+                  {snapshot.session.state === 'playing' && !isSpectator && (
+                    <button
+                      className="btn"
+                      type="button"
+                      onClick={() => {
+                        if (window.confirm('［∞残響］を1つ使い、〈∞共鳴〉を1D3下げますか？')) {
+                          send({ type: 'use_noise_gate', echoId: selectedEchoId });
+                        }
+                      }}
+                    >
+                      ノイズゲートを使う（〈∞共鳴〉−1D3）
+                    </button>
+                  )}
+                </div>
+              )}
+              {canGainEcho && (
+                <form
+                  className="card"
+                  style={{ padding: 12 }}
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    send({ type: 'gain_echo', scenarioName: echoScenario ?? snapshot.session.title, emotion: echoEmotion });
+                  }}
+                >
+                  <div style={{ fontWeight: 700 }}>生還した共鳴者は［∞残響］を得ます</div>
+                  <label className="label">
+                    シナリオ名
+                    <input
+                      className="input"
+                      value={echoScenario ?? snapshot.session.title}
+                      onChange={(e) => setEchoScenario(e.target.value)}
+                      required
+                    />
+                  </label>
+                  <label className="label">
+                    感情
+                    <select className="select" value={echoEmotion} onChange={(e) => setEchoEmotion(e.target.value)}>
+                      {EMOTIONS.map((em) => <option key={em.name} value={em.name}>{em.name}</option>)}
+                    </select>
+                  </label>
+                  <button className="btn btn-gold" type="submit">残響を記入する</button>
+                </form>
+              )}
             </section>
           ) : (
             <section style={{ fontSize: 14, color: 'var(--text-muted)' }}>
@@ -1011,6 +1277,7 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                 ['ai', 'AI-DL・指示'],
                 ['narration', 'DL描写'],
                 ['check', '判定依頼'],
+                ['round', 'ラウンド'],
                 ['stat', '数値修正'],
                 ['prep', 'シナリオ・準備'],
                 ['memory', '記憶'],
@@ -1516,6 +1783,41 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                   }}
                 >
                   判定を依頼する
+                </button>
+              </div>
+            )}
+
+            {hostTab === 'round' && (
+              <div className="card">
+                <label className="label">
+                  イニシアチブに使う能力値
+                  <select className="select" value={roundAbility} onChange={(e) => setRoundAbility(e.target.value)}>
+                    {ALLOCATABLE_ABILITIES.map((ab) => <option key={ab} value={ab}>{ab}</option>)}
+                  </select>
+                </label>
+                <label className="label">
+                  加算する技能
+                  <select className="select" value={roundSkillId} onChange={(e) => setRoundSkillId(e.target.value)}>
+                    <option value="">（なし）</option>
+                    {allSkills.filter((s) => s.kind !== 'resonance').map((s) => (
+                      <option key={s.id} value={s.id}>〈{s.name}〉</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="label">
+                  終了条件（PLの画面には出ません）
+                  <input className="input" value={roundEnd} onChange={(e) => setRoundEnd(e.target.value)} placeholder="例: 怪異を退ける" />
+                </label>
+                <button
+                  className="btn btn-gold"
+                  type="button"
+                  disabled={round !== null || snapshot.session.state !== 'playing' || snapshot.aiStatus.busy}
+                  onClick={() => {
+                    send({ type: 'start_round', ability: roundAbility, plusSkill: roundSkillId, endCondition: roundEnd });
+                    setHostOpen(false);
+                  }}
+                >
+                  {round ? 'ラウンド進行中です' : 'ラウンド進行を始める'}
                 </button>
               </div>
             )}

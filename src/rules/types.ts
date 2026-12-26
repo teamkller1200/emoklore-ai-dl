@@ -126,6 +126,7 @@ export interface CharacterStatus {
 }
 
 export interface EchoEntry {
+  id: string;
   scenarioName: string;
   emotion: string;
   used: boolean;

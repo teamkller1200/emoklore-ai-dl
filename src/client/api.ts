@@ -5,6 +5,7 @@ import type {
   Condition,
   EchoEntry,
   ResonanceEmotions,
+  RoundState,
   SkillDef,
 } from '../rules/client.ts';
 
@@ -118,6 +119,14 @@ export interface PendingCheckView {
   defender?: 'a' | 'b' | 'none';
   opponentNpc?: string;
   relatedCheckId?: string;
+  harmonyApplied?: boolean;
+}
+
+export interface PendingEchoView {
+  checkId: string;
+  playerId: string;
+  characterId: string;
+  characterName: string;
 }
 
 export interface ScenarioNpc {
@@ -227,7 +236,8 @@ export interface RoundView {
   initiativeAbility: string;
   plusSkillName: string | null;
   endCondition: string;
-  order: Array<{ id: string; name: string; initiative: number; tieBreaker: number[] }>;
+  state: RoundState;
+  currentId: string | null;
 }
 
 export interface RevealedHandoutView {
@@ -282,6 +292,7 @@ export interface RoomSnapshot {
   members: MemberSummary[];
   events: SessionEvent[];
   pendingChecks: PendingCheckView[];
+  pendingEchoes: PendingEchoView[];
   declarationCount: number;
   declarationTargetCount: number;
   activeSpeaker: string | null;

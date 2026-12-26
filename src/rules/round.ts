@@ -152,6 +152,33 @@ export function waitTurn(state: RoundState): RoundState {
   };
 }
 
+export type RoundTurnAction = 'act' | 'pass' | 'wait' | 'focus';
+
+// 手番の操作を適用する。今できない操作なら null を返す
+export function takeTurn(state: RoundState, action: RoundTurnAction, id: string): RoundState | null {
+  if (action === 'focus') {
+    // リアクション専念を宣言できるのは、まだ誰も手番を使っていないラウンド開始時だけ
+    const target = state.participants.find((p) => p.id === id);
+    if (target?.state !== 'active') return null;
+    if (state.participants.some((p) => p.state !== 'active' && p.state !== 'reaction_focus')) return null;
+    const maxEvasions = getMaxEvasions(target.crisisSenseLevel, true);
+    return {
+      ...state,
+      participants: updateParticipant(state.participants, id, {
+        reactionFocus: true,
+        state: 'reaction_focus',
+        maxEvasions,
+        remainingEvasions: maxEvasions,
+      }),
+      turnOrder: state.turnOrder.filter((x) => x !== id),
+    };
+  }
+  if (currentTurnId(state) !== id) return null;
+  if (action === 'act') return actTurn(state);
+  if (action === 'pass') return passTurn(state);
+  return state.currentIndex < state.turnOrder.length ? waitTurn(state) : null;
+}
+
 export function useEvasion(
   state: RoundState,
   participantId: string,

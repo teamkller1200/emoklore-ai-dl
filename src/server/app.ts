@@ -4,6 +4,7 @@ import { dirname, extname, join, resolve, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
+  applyNoiseGate,
   buildCcfoliaPiece,
   calcHarmonyDiceBonus,
   calcMaxHp,
@@ -19,6 +20,7 @@ import {
   performSkillCheck,
   resolveSkillForCheck,
   rollHowlingTable,
+  takeTurn,
   validateCharacterCreation,
 } from '../rules/index.ts';
 import type {
@@ -29,6 +31,7 @@ import type {
   ResonanceEmotions,
   SkillDef,
 } from '../rules/index.ts';
+import { startRound } from './ai/tools.ts';
 import { testLlmConnection } from './ai/client.ts';
 import { AiDlEngine } from './ai/engine.ts';
 import { deleteMemory, listMemories, summarizeMemory, upsertMemory, type MemoryKind } from './ai/memory.ts';
@@ -57,10 +60,15 @@ import {
   appendEvent,
   applyNarrationEdits,
   filterEventsForViewer,
+  consumeEcho,
+  gainEcho,
   getActiveEvents,
   invalidateEventsByAiTurn,
+  readEchoes,
   rebuildSessionState,
+  rerollWithEcho,
   rewindSession,
+  setSessionState,
   type CheckRolledPayload,
   type MemberRole,
   type NarrationSegment,
@@ -317,6 +325,14 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
     return db.prepare('SELECT * FROM sessions WHERE id = ?').get(sessionId) as SessionRow | undefined;
   };
 
+  const characterProblem = (characterId: string, ownerId: string): string | null => {
+    const row = db.prepare('SELECT owner_id, status FROM characters WHERE id = ?').get(characterId) as
+      | { owner_id: string; status: string }
+      | undefined;
+    if (!row || row.owner_id !== ownerId) return 'キャラクターの指定が不正です';
+    return row.status === 'lost' ? 'ロストした共鳴者は参加できません' : null;
+  };
+
   const buildSnapshot = (sessionId: string, viewerPlayerId: string, viewerRole: MemberRole) => {
     const session = getSession(sessionId);
     if (!session) throw new Error('セッションが見つからない');
@@ -418,7 +434,8 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
       members,
       events: visibleEvents,
       pendingChecks: visiblePending,
-      declarationCount: rebuilt.declarations.length,
+      pendingEchoes: rebuilt.pendingEchoes,
+      declarationCount: plMembers.filter((m) => m.declared).length,
       declarationTargetCount: plMembers.length,
       activeSpeaker: rebuilt.activeSpeaker,
       stopped: rebuilt.stopped,
@@ -439,14 +456,15 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
 
   aiEngine = new AiDlEngine(db, (sid) => broadcastSnapshot(sid));
 
-  // チャットは送信直後にAI-DLへ渡す
+  // 秘密メッセージとルール質問はすぐに、行動宣言は全員そろってからAI-DLへ渡す
   const maybeStartAiOnChat = (
     sessionId: string,
     kind: 'action' | 'secret_to_dl' | 'rule_question',
     sender: { playerId: string; playerName: string; characterName: string | null; text: string },
   ): void => {
     const session = getSession(sessionId);
-    if (!session || session.state !== 'playing') return;
+    if (!session || session.state === 'ended') return;
+    if (session.state !== 'playing' && kind !== 'rule_question') return;
     const aiConfig = parseSessionAiConfig(session.ai_config_json);
     if (!aiConfig.aiDlEnabled) return;
     const rebuilt = rebuildSessionState(db, sessionId);
@@ -473,7 +491,19 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
       });
       return;
     }
-    if (rebuilt.pendingChecks.length > 0) return;
+    if (rebuilt.pendingChecks.length > 0 || rebuilt.pendingEchoes.length > 0) return;
+    // ラウンド進行中は1人ずつ行動するので、全員を待たない
+    if (!rebuilt.round) {
+      const waiting = (
+        db
+          .prepare(
+            `SELECT player_id FROM session_members
+             WHERE session_id = ? AND (role = 'pl' OR (role = 'host' AND character_id IS NOT NULL))`,
+          )
+          .all(sessionId) as unknown as Array<{ player_id: string }>
+      ).some((m) => !rebuilt.declarations.includes(m.player_id));
+      if (waiting) return;
+    }
     void aiEngine.runTurn(sessionId);
   };
 
@@ -483,7 +513,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
     const aiConfig = parseSessionAiConfig(session.ai_config_json);
     if (!aiConfig.aiDlEnabled) return;
     const rebuilt = rebuildSessionState(db, sessionId);
-    if (rebuilt.pendingChecks.length === 0 && !rebuilt.pendingApproval) {
+    if (rebuilt.pendingChecks.length === 0 && rebuilt.pendingEchoes.length === 0 && !rebuilt.pendingApproval) {
       void aiEngine.runTurn(sessionId, { skipGate: true });
     }
   };
@@ -494,6 +524,13 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
       .prepare('SELECT custom_skills_json FROM scenarios WHERE id = ?')
       .get(session.scenario_id) as { custom_skills_json: string } | undefined;
     return row ? (JSON.parse(row.custom_skills_json) as SkillDef[]) : [];
+  };
+
+  // 前の判定が残ったまま次の行動を受け付けると、その行動の判定の要否が確認されない
+  const requireActionsDone = (rebuilt: ReturnType<typeof rebuildSessionState>): void => {
+    if (rebuilt.pendingChecks.length > 0 || rebuilt.pendingEchoes.length > 0 || rebuilt.pendingApproval) {
+      throw new Error('前の行動の処理が終わるまで待ってください');
+    }
   };
 
   const handleWsMessage = (ws: WebSocket, meta: SocketClientMeta, raw: string): void => {
@@ -531,6 +568,23 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
         if (!text) throw new Error('メッセージが空です');
         if (kind !== 'action' && kind !== 'secret_to_dl' && kind !== 'rule_question') {
           throw new Error('発言の種類が不正です');
+        }
+        if ((session.state === 'prep' || session.state === 'rules') && kind !== 'rule_question') {
+          throw new Error('セッション開始前に送れるのはルール質問だけです');
+        }
+        if (kind === 'action') {
+          const rebuilt = rebuildSessionState(db, meta.roomId);
+          if (rebuilt.round || parseSessionAiConfig(session.ai_config_json).aiDlEnabled) requireActionsDone(rebuilt);
+          if (rebuilt.round) {
+            if (!ownChar || rebuilt.round.currentId !== ownChar.id) {
+              const current = rebuilt.round.state.participants.find((p) => p.id === rebuilt.round?.currentId);
+              throw new Error(
+                current
+                  ? `いまは${current.name}の手番です`
+                  : '全員の手番が終わりました。DLの描写を待ってください',
+              );
+            }
+          }
         }
         const visibleTo = kind === 'secret_to_dl' ? meta.playerId : null;
         appendEvent(
@@ -800,9 +854,25 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
         const emotions = JSON.parse(charRow.emotions_json) as ResonanceEmotions;
         const charState = rebuilt.charStates[charRow.id];
         const curRes = charState?.resonanceLevel ?? charRow.resonance_initial;
-        const usedHarmony = Boolean(msg.useHarmony);
+        // 残響は生涯1回の資源なので、ホストが代わりに振るときは使わせない
+        const spendsHarmony = Boolean(msg.useHarmony) && !pending.harmonyApplied;
+        if (spendsHarmony && pending.targetPlayerId !== meta.playerId) {
+          throw new Error('ハーモニーは本人だけが使えます');
+        }
+        if (spendsHarmony && !readEchoes(db, charRow.id).some((e) => !e.used)) {
+          throw new Error('未使用の［∞残響］がありません');
+        }
+        const usedHarmony = spendsHarmony || Boolean(pending.harmonyApplied);
         const harmonyBonus = usedHarmony ? calcHarmonyDiceBonus(curRes) : 0;
         const isProxy = pending.targetPlayerId !== meta.playerId;
+
+        const commitRoll = (rolled: CheckRolledPayload): void => {
+          if (spendsHarmony) {
+            consumeEcho(db, meta.roomId, 'harmony', charRow, msg.echoId, { checkId: pending.checkId });
+          }
+          const echoAvailable = readEchoes(db, charRow.id).some((e) => !e.used);
+          appendEvent(db, meta.roomId, 'check_rolled', { ...rolled, ...(echoAvailable ? { echoAvailable } : {}) });
+        };
 
         let payload: CheckRolledPayload;
         if (pending.kind === 'skill' || pending.kind === 'opposed') {
@@ -821,15 +891,17 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
           });
 
           let opposedOutcome: string | undefined;
+          let npcResult: CheckRolledPayload['npcResult'];
           if (pending.kind === 'opposed') {
             if (pending.opponentNpc) {
-              const npcCheck = performSkillCheck({
+              const npcCheck = pending.npcResult ?? performSkillCheck({
                 characterSkills: [],
                 abilities: { 身体: 3, 器用: 3, 精神: 3, 五感: 3, 知力: 3, 魅力: 3, 社会: 3, 運勢: 3 },
                 skillId: 'undo',
                 diceBonus: 1,
                 rng: cryptoRng,
               }).result;
+              npcResult = npcCheck;
               const isAttacker = pending.defender !== pending.side;
               const oppRes = isAttacker
                 ? performOpposedCheck(result, npcCheck, pending.defender !== 'none')
@@ -884,6 +956,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
             ...(pending.reason?.includes('憑依抵抗') ? { isPossessionResistance: true } : {}),
             ...(pending.opposedGroupId ? { opposedGroupId: pending.opposedGroupId } : {}),
             ...(opposedOutcome ? { opposedOutcome } : {}),
+            ...(npcResult ? { npcResult } : {}),
           };
         } else if (pending.kind === 'possession') {
           const voluntarySurrender = Boolean(msg.voluntarySurrender);
@@ -917,7 +990,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
             needsResistanceCheck: posResult.needsResistanceCheck && !voluntarySurrender,
             voluntarySurrender: voluntarySurrender && posResult.canVoluntarilySurrender,
           };
-          appendEvent(db, meta.roomId, 'check_rolled', payload as unknown as Record<string, unknown>);
+          commitRoll(payload);
           if (posResult.needsResistanceCheck && !voluntarySurrender) {
             const egoRes = resolveSkillForCheck(skills, 'jiga', {
               catalog: getSkillCatalog(getCustomSkillsForSession(session)),
@@ -994,9 +1067,60 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
           };
         }
 
-        appendEvent(db, meta.roomId, 'check_rolled', payload as unknown as Record<string, unknown>);
+        commitRoll(payload);
         broadcastSnapshot(meta.roomId);
         maybeStartAiAfterChecks(meta.roomId);
+        return;
+      }
+
+      if (actionType === 'use_echo' || actionType === 'decline_echo') {
+        if (aiEngine.getStatus(meta.roomId).busy) throw new Error('AI-DLが生成中です。終わるまで待ってください');
+        const target = rebuildSessionState(db, meta.roomId).pendingEchoes.find((e) => e.checkId === msg.checkId);
+        if (!target) throw new Error('エコーを使えるのは判定の直後だけです');
+        if (actionType === 'use_echo') {
+          if (target.playerId !== meta.playerId) throw new Error('エコーは本人だけが使えます');
+          rerollWithEcho(db, meta.roomId, target, msg.echoId);
+          broadcastSnapshot(meta.roomId);
+          return;
+        }
+        if (target.playerId !== meta.playerId && !isHost) throw new Error('権限がありません');
+        appendEvent(db, meta.roomId, 'echo_declined', { checkId: target.checkId });
+        broadcastSnapshot(meta.roomId);
+        maybeStartAiAfterChecks(meta.roomId);
+        return;
+      }
+
+      if (actionType === 'use_noise_gate') {
+        if (isSpectator || !ownChar) throw new Error('共鳴者が割り当てられていません');
+        if (session.state !== 'playing') throw new Error('ノイズゲートはセッション中だけ使えます');
+        const cur = rebuildSessionState(db, meta.roomId).charStates[ownChar.id];
+        if (!cur) throw new Error('キャラクターが見つかりません');
+        const gate = applyNoiseGate(cur.resonanceLevel, cryptoRng);
+        consumeEcho(db, meta.roomId, 'noise_gate', ownChar, msg.echoId, {
+          roll: gate.roll,
+          previousResonanceLevel: gate.previousLevel,
+          newResonanceLevel: gate.newLevel,
+        });
+        broadcastSnapshot(meta.roomId);
+        return;
+      }
+
+      if (actionType === 'gain_echo') {
+        if (isSpectator || !ownChar) throw new Error('共鳴者が割り当てられていません');
+        if (session.state !== 'ended') throw new Error('［∞残響］はセッション終了後に得られます');
+        const scenarioName = typeof msg.scenarioName === 'string' ? msg.scenarioName.trim() : '';
+        const emotion = typeof msg.emotion === 'string' ? msg.emotion.trim() : '';
+        if (!scenarioName || !emotion) throw new Error('シナリオ名と感情を入力してください');
+        const conditions = rebuildSessionState(db, meta.roomId).charStates[ownChar.id]?.conditions ?? [];
+        if (conditions.includes('死亡') || conditions.includes('逸脱')) {
+          throw new Error('生還した共鳴者だけが［∞残響］を得られます');
+        }
+        const gained = getActiveEvents(db, meta.roomId).some(
+          (e) => e.type === 'echo_gained' && e.payload.characterId === ownChar.id,
+        );
+        if (gained) throw new Error('このセッションの［∞残響］は記入済みです');
+        gainEcho(db, meta.roomId, ownChar, scenarioName, emotion);
+        broadcastSnapshot(meta.roomId);
         return;
       }
 
@@ -1068,10 +1192,79 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
         return;
       }
 
+      // 全員の行動宣言を待たずにAI-DLへ渡す
+      if (actionType === 'proceed') {
+        if (isSpectator) throw new Error('観戦者は操作できません');
+        if (session.state !== 'playing') throw new Error('セッションの進行中だけ操作できます');
+        if (!parseSessionAiConfig(session.ai_config_json).aiDlEnabled) throw new Error('AI-DLが無効です');
+        if (aiEngine.getStatus(meta.roomId).busy) throw new Error('AI-DLが生成中です。終わるまで待ってください');
+        const rebuilt = rebuildSessionState(db, meta.roomId);
+        requireActionsDone(rebuilt);
+        if (rebuilt.declarations.length === 0) throw new Error('行動宣言がまだありません');
+        void aiEngine.runTurn(meta.roomId);
+        return;
+      }
+
       if (actionType === 'advance_declarations') {
         if (!isHost) throw new Error('ホストのみ操作できます');
         appendEvent(db, meta.roomId, 'declarations_cleared', { actorPlayerId: meta.playerId });
         broadcastSnapshot(meta.roomId);
+        return;
+      }
+
+      if (actionType === 'start_round' || actionType === 'end_round') {
+        if (!isHost) throw new Error('ホストのみ操作できます');
+        if (session.state !== 'playing') throw new Error('セッションの進行中だけ操作できます');
+        if (aiEngine.getStatus(meta.roomId).busy) throw new Error('AI-DLが生成中です。終わるまで待ってください');
+        if (actionType === 'start_round') {
+          const rows = db
+            .prepare(
+              `SELECT c.id, c.name, c.abilities_json, c.skills_json
+               FROM session_members sm JOIN characters c ON c.id = sm.character_id
+               WHERE sm.session_id = ?`,
+            )
+            .all(meta.roomId) as unknown as Array<Pick<CharacterRow, 'id' | 'name' | 'abilities_json' | 'skills_json'>>;
+          const started = startRound(
+            db,
+            meta.roomId,
+            rows.map((r) => ({
+              id: r.id,
+              name: r.name,
+              abilities: JSON.parse(r.abilities_json) as Abilities,
+              skills: JSON.parse(r.skills_json) as CharacterSkill[],
+            })),
+            getCustomSkillsForSession(session),
+            { ability: msg.ability, plusSkill: msg.plusSkill, endCondition: msg.endCondition },
+          );
+          if (!started.ok) throw new Error(started.error);
+        } else {
+          if (!rebuildSessionState(db, meta.roomId).round) throw new Error('ラウンド進行中ではありません');
+          appendEvent(db, meta.roomId, 'round_ended', {});
+        }
+        broadcastSnapshot(meta.roomId);
+        return;
+      }
+
+      if (actionType === 'round_turn') {
+        const action = msg.action;
+        if (action !== 'pass' && action !== 'wait' && action !== 'focus') throw new Error('手番の操作が不正です');
+        if (isSpectator) throw new Error('観戦者は操作できません');
+        if (session.state !== 'playing') throw new Error('セッションの進行中だけ操作できます');
+        if (aiEngine.getStatus(meta.roomId).busy) throw new Error('AI-DLが生成中です。終わるまで待ってください');
+        const rebuilt = rebuildSessionState(db, meta.roomId);
+        if (!rebuilt.round) throw new Error('ラウンド進行中ではありません');
+        requireActionsDone(rebuilt);
+        // 離席や戦闘不能で手番が止まらないよう、ホストは現在の手番を代わりに進められる
+        const characterId = isHost && action !== 'focus' ? rebuilt.round.currentId : ownChar?.id;
+        const next = characterId ? takeTurn(rebuilt.round.state, action, characterId) : null;
+        if (!next) throw new Error('いまはその操作ができません');
+        appendEvent(db, meta.roomId, 'round_turn', {
+          action,
+          characterId,
+          characterName: next.participants.find((p) => p.id === characterId)?.name ?? '',
+        });
+        broadcastSnapshot(meta.roomId);
+        if (rebuildSessionState(db, meta.roomId).round?.currentId === null) maybeStartAiAfterChecks(meta.roomId);
         return;
       }
 
@@ -1202,9 +1395,20 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
         if (nextState !== 'prep' && nextState !== 'rules' && nextState !== 'playing' && nextState !== 'ended') {
           throw new Error('セッション状態が不正です');
         }
-        db.prepare('UPDATE sessions SET state = ? WHERE id = ?').run(nextState, meta.roomId);
-        appendEvent(db, meta.roomId, 'session_state_changed', { state: nextState });
+        setSessionState(db, meta.roomId, nextState);
         broadcastSnapshot(meta.roomId);
+        return;
+      }
+
+      if (actionType === 'start_session') {
+        if (!isHost) throw new Error('ホストのみ操作できます');
+        if (session.state !== 'prep' && session.state !== 'rules') throw new Error('セッションはすでに始まっています');
+        if (aiEngine.getStatus(meta.roomId).busy) throw new Error('AI-DLが生成中です。終わってから開始してください');
+        setSessionState(db, meta.roomId, 'playing');
+        broadcastSnapshot(meta.roomId);
+        if (parseSessionAiConfig(session.ai_config_json).aiDlEnabled) {
+          void aiEngine.runTurn(meta.roomId, { skipGate: true });
+        }
         return;
       }
 
@@ -1412,10 +1616,17 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
           const resInit = skills.find((s) => s.skillId === 'kyomei')?.level ?? 1;
           const profile = (source.profile && typeof source.profile === 'object' ? source.profile : {}) as Record<string, string>;
           const avatarUrl = typeof source.avatarUrl === 'string' && source.avatarUrl.startsWith('/uploads/') ? source.avatarUrl : null;
-          const echoes = Array.isArray(source.echoes) ? source.echoes : [];
+          const echoes: EchoEntry[] = (Array.isArray(source.echoes) ? (source.echoes as Array<Partial<EchoEntry> | null>) : [])
+            .filter((e) => e !== null && typeof e === 'object')
+            .map((e) => ({
+              id: generateId(),
+              scenarioName: String(e.scenarioName ?? ''),
+              emotion: String(e.emotion ?? ''),
+              used: Boolean(e.used),
+            }));
           db.prepare(
             `INSERT INTO characters (id, owner_id, name, profile_json, abilities_json, skills_json, emotions_json, avatar_url, resonance_initial, status, echoes_json, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           ).run(
             id,
             player.id,
@@ -1426,6 +1637,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
             JSON.stringify(emotions),
             avatarUrl,
             resInit,
+            source.status === 'lost' ? 'lost' : 'active',
             JSON.stringify(echoes),
             now,
             now,
@@ -1478,7 +1690,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
             const now = new Date().toISOString();
             db.prepare(
               `INSERT INTO characters (id, owner_id, name, profile_json, abilities_json, skills_json, emotions_json, avatar_url, resonance_initial, status, echoes_json, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             ).run(
               newId,
               player.id,
@@ -1489,6 +1701,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
               row.emotions_json,
               row.avatar_url,
               row.resonance_initial,
+              row.status,
               row.echoes_json,
               now,
               now,
@@ -1591,8 +1804,14 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
           const body = await readJsonBody(req);
           const title = typeof body.title === 'string' ? body.title.trim() : '';
           const passphrase = typeof body.passphrase === 'string' ? body.passphrase : '';
-          if (!title || !passphrase) {
-            sendJson(res, 400, { error: 'ルーム名と合言葉を入力してください' });
+          if (!title) {
+            sendJson(res, 400, { error: 'ルーム名を入力してください' });
+            return;
+          }
+          const characterId = typeof body.characterId === 'string' && body.characterId ? body.characterId : null;
+          const problem = characterId && characterProblem(characterId, player.id);
+          if (problem) {
+            sendJson(res, 400, { error: problem });
             return;
           }
           const sceneTitle = typeof body.sceneTitle === 'string' && body.sceneTitle.trim() ? body.sceneTitle.trim() : '導入';
@@ -1635,7 +1854,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
           const roomId = generateId();
           db.prepare(
             `INSERT INTO sessions (id, title, scene_title, passphrase_hash, host_player_id, scenario_id, state, house_rules_json, quickstart, ai_config_json, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, 'playing', ?, ?, ?, ?)`,
+             VALUES (?, ?, ?, ?, ?, ?, 'prep', ?, ?, ?, ?)`,
           ).run(
             roomId,
             title,
@@ -1649,7 +1868,6 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
             now,
           );
 
-          const characterId = typeof body.characterId === 'string' && body.characterId ? body.characterId : null;
           db.prepare(
             `INSERT INTO session_members (session_id, player_id, character_id, role, ng_topics, joined_at)
              VALUES (?, ?, ?, 'host', '', ?)`,
@@ -1695,11 +1913,9 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
                   ? body.characterId
                   : null;
             if (characterId) {
-              const charRow = db.prepare('SELECT owner_id FROM characters WHERE id = ?').get(characterId) as
-                | { owner_id: string }
-                | undefined;
-              if (!charRow || charRow.owner_id !== player.id) {
-                sendJson(res, 400, { error: 'キャラクターの指定が不正です' });
+              const problem = characterProblem(characterId, player.id);
+              if (problem) {
+                sendJson(res, 400, { error: problem });
                 return;
               }
             }
@@ -1767,12 +1983,11 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
                 : typeof body.characterId === 'string' && body.characterId
                   ? body.characterId
                   : member.character_id;
-            if (characterId) {
-              const charRow = db.prepare('SELECT owner_id FROM characters WHERE id = ?').get(characterId) as
-                | { owner_id: string }
-                | undefined;
-              if (!charRow || charRow.owner_id !== player.id) {
-                sendJson(res, 400, { error: 'キャラクターの指定が不正です' });
+            // 割り当て済みのままなら、ロスト後もほかの項目を保存できる
+            if (characterId && characterId !== member.character_id) {
+              const problem = characterProblem(characterId, player.id);
+              if (problem) {
+                sendJson(res, 400, { error: problem });
                 return;
               }
             }
@@ -1860,6 +2075,10 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
             if (Array.isArray(body.memberAssignments)) {
               for (const item of body.memberAssignments as Array<{ playerId?: string; characterId?: string | null }>) {
                 if (typeof item.playerId !== 'string') continue;
+                const assigned = item.characterId
+                  ? (db.prepare('SELECT status FROM characters WHERE id = ?').get(item.characterId) as { status: string } | undefined)
+                  : undefined;
+                if (assigned?.status === 'lost') continue;
                 db.prepare(
                   'UPDATE session_members SET character_id = ? WHERE session_id = ? AND player_id = ?',
                 ).run(item.characterId ?? null, roomId, item.playerId);

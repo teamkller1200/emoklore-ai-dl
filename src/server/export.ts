@@ -84,6 +84,18 @@ function formatEventEntries(ev: SessionEventRecord): FormattedEntry[] {
       text: `数値修正 ${String(p.characterName ?? '')}（${String(p.actorName ?? '')}）: ${JSON.stringify(p.changes ?? {})} / ${String(p.reason ?? '')}`,
     }];
   }
+  if (ev.type === 'echo_used') {
+    const effect =
+      p.effect === 'noise_gate'
+        ? `ノイズゲート 1D3=${String(p.roll ?? '')} 共鳴Lv${String(p.previousResonanceLevel ?? '')}->${String(p.newResonanceLevel ?? '')}`
+        : p.effect === 'echo'
+          ? `エコー（振り直し前の成功数${(p.previousResult as CheckResult | undefined)?.successes ?? 0}）`
+          : 'ハーモニー';
+    return [{ text: `残響効果 ${String(p.characterName ?? '')}: ${effect}` }];
+  }
+  if (ev.type === 'echo_gained') {
+    return [{ text: `残響獲得 ${String(p.characterName ?? '')}: ${String(p.scenarioName ?? '')}／${String(p.emotion ?? '')}` }];
+  }
   if (ev.type === 'stop_signal') {
     return [{ text: `[配慮] ${String(p.message ?? 'ストップが押されました')}` }];
   }
