@@ -152,6 +152,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
   ensureColumn(db, 'sessions', 'ai_config_json', "TEXT NOT NULL DEFAULT '{}'");
   ensureColumn(db, 'scenarios', 'owner_id', 'TEXT');
   ensureColumn(db, 'scenarios', 'updated_at', 'TEXT');
+  ensureColumn(db, 'scenarios', 'backgrounds_json', "TEXT NOT NULL DEFAULT '{}'");
+  ensureColumn(db, 'scenarios', 'scenes_json', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(db, 'memory', 'meta_json', "TEXT NOT NULL DEFAULT '{}'");
 
   return db;

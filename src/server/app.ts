@@ -74,7 +74,7 @@ import {
   type NarrationSegment,
 } from './events.ts';
 import { exportSessionLog } from './export.ts';
-import { loadScenarioCatalog, toScenarioCatalogItem } from './scenario-catalog.ts';
+import { importScenarioImages, loadScenarioCatalog, toScenarioCatalogItem, type ScenarioCatalogScene } from './scenario-catalog.ts';
 
 interface PlayerRow {
   id: string;
@@ -121,6 +121,8 @@ interface ScenarioRow {
   handouts_json: string;
   mysteries_json: string;
   npcs_json: string;
+  backgrounds_json: string;
+  scenes_json: string;
   custom_skills_json: string;
   license_note: string;
   owner_id: string | null;
@@ -358,6 +360,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
     const npcs = scenarioRow ? (JSON.parse(scenarioRow.npcs_json || '[]') as ScenarioNpc[]) : [];
     const mysteries = scenarioRow ? (JSON.parse(scenarioRow.mysteries_json || '[]') as ScenarioMystery[]) : [];
     const customSkills = scenarioRow ? (JSON.parse(scenarioRow.custom_skills_json || '[]') as SkillDef[]) : [];
+    const backgrounds = JSON.parse(scenarioRow?.backgrounds_json || '{}') as Record<string, string>;
     const rawHandouts = scenarioRow ? (JSON.parse(scenarioRow.handouts_json || '{}') as SessionHandouts) : {};
     const handouts = {
       public: rawHandouts.public ?? '',
@@ -399,12 +402,20 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
       (c) => viewerRole === 'host' || c.targetPlayerId === viewerPlayerId || true,
     );
 
+    // NPCは最初のセリフが公開されるまで、PLと観戦に名前も画像も送らない
+    const spoken = new Set(
+      visibleEvents
+        .filter((ev) => ev.type === 'dl_narration')
+        .flatMap((ev) => ((ev.payload.segments ?? []) as NarrationSegment[]).map((s) => s.speaker)),
+    );
+
     const plMembers = members.filter((m) => m.role === 'pl' || (m.role === 'host' && m.characterId));
     return {
       session: {
         id: session.id,
         title: session.title,
         sceneTitle: rebuilt.sceneTitle,
+        backgroundUrl: backgrounds[rebuilt.sceneTitle.normalize('NFC')] ?? null,
         state: session.state,
         quickstart: Boolean(session.quickstart),
         hostPlayerId: session.host_player_id,
@@ -423,10 +434,12 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
               summary: scenarioRow.summary,
               body: scenarioRow.body,
               licenseNote: scenarioRow.license_note,
+              sceneNames: (JSON.parse(scenarioRow.scenes_json) as ScenarioCatalogScene[]).map((s) => s.name),
             }
           : undefined,
-      mysteries,
-      npcs,
+      // 設定メモと共鳴表は真相を含むので、PLと観戦には送らない
+      mysteries: viewerRole === 'host' ? mysteries : undefined,
+      npcs: viewerRole === 'host' ? npcs : npcs.filter((n) => spoken.has(`npc:${n.name}`)).map(({ note: _note, ...npc }) => npc),
       customSkills,
       handouts,
       round: rebuilt.round,
@@ -1814,7 +1827,6 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
             sendJson(res, 400, { error: problem });
             return;
           }
-          const sceneTitle = typeof body.sceneTitle === 'string' && body.sceneTitle.trim() ? body.sceneTitle.trim() : '導入';
           const quickstart = body.quickstart ? 1 : 0;
           const now = new Date().toISOString();
           const requestedScenarioId = typeof body.scenarioId === 'string' ? body.scenarioId.trim() : '';
@@ -1825,14 +1837,17 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
             sendJson(res, 400, { error: '使用するシナリオを一覧から選択してください' });
             return;
           }
+          const sceneTitle =
+            (typeof body.sceneTitle === 'string' && body.sceneTitle.trim()) || catalogScenario.scenes[0]?.name || '導入';
           const scenarioId = generateId();
+          const images = importScenarioImages(scenarioCatalogDir, catalogScenario, options.uploadsDir);
           const handouts: SessionHandouts = {
             public: catalogScenario.publicHandout,
             secrets: catalogScenario.secretHandouts,
           };
           db.prepare(
-            `INSERT INTO scenarios (id, title, body, summary, handouts_json, mysteries_json, npcs_json, custom_skills_json, license_note, owner_id, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO scenarios (id, title, body, summary, handouts_json, mysteries_json, npcs_json, backgrounds_json, scenes_json, custom_skills_json, license_note, owner_id, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           ).run(
             scenarioId,
             catalogScenario.title,
@@ -1840,7 +1855,9 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
             catalogScenario.summary,
             JSON.stringify(handouts),
             JSON.stringify(catalogScenario.mysteries),
-            JSON.stringify(catalogScenario.npcs),
+            JSON.stringify(images.npcs),
+            JSON.stringify(images.backgrounds),
+            JSON.stringify(catalogScenario.scenes),
             JSON.stringify(catalogScenario.customSkills),
             catalogScenario.licenseNote,
             player.id,

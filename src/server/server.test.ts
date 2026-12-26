@@ -103,12 +103,19 @@ test('HTTP + WebSocket + SQLite 結合テスト', async (t) => {
       body: 'テスト本文',
       publicHandout: '全員用ハンドアウト',
       secretHandouts: {},
-      npcs: [{ id: 'npc1', name: '管理人・佐伯', initial: '管' }],
-      mysteries: [],
+      npcs: [{ id: 'npc1', name: '管理人・佐伯', initial: '管', note: '真相メモ' }],
+      scenes: [{ name: 'シーン1 玄関', note: '開始時' }, { name: 'シーン2 廊下', note: '玄関を出たとき' }],
+      mysteries: [{ id: 'm1', name: '怪', emotion: '恐怖', resonanceTable: ['共鳴表の中身', '2', '3', '4', '5', '6'] }],
       customSkills: [],
       licenseNote: 'テスト用',
     }),
   );
+
+  const imagePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  for (const [sub, name] of [['npc', 'npc1'], ['bg', 'シーン2 廊下']] as const) {
+    mkdirSync(join(scenarioCatalogDir, 'test-scenario', sub), { recursive: true });
+    writeFileSync(join(scenarioCatalogDir, 'test-scenario', sub, `${name}.png`), imagePng);
+  }
 
   let app = createAppServer({ dbPath, uploadsDir, scenarioCatalogDir });
   await new Promise<void>((res) => app.server.listen(0, '127.0.0.1', () => res()));
@@ -214,13 +221,16 @@ test('HTTP + WebSocket + SQLite 結合テスト', async (t) => {
     token: hostToken,
     body: {
       title: 'テスト館',
-      sceneTitle: 'シーン1 ／ 玄関',
       passphrase: 'secret-word',
       scenarioId: 'test-scenario',
     },
   });
   assert.equal(roomRes.status, 201);
   const roomId = roomRes.data.roomId as string;
+  const firstState = roomRes.data.state as JsonObj;
+  assert.equal((firstState.session as JsonObj).backgroundUrl, null);
+  assert.equal((firstState.session as JsonObj).sceneTitle, 'シーン1 玄関');
+  assert.equal((await fetch(`${baseUrl}${(firstState.npcs as JsonObj[])[0]!.avatarUrl as string}`)).status, 200);
 
   const wrongJoin = await api(baseUrl, `/api/rooms/${roomId}/join`, {
     method: 'POST',
@@ -316,14 +326,32 @@ test('HTTP + WebSocket + SQLite 結合テスト', async (t) => {
 
   hostWs.send({
     type: 'dl_narration',
-    sceneTitle: 'シーン2 ／ 廊下',
-    segments: [{ speaker: 'narration', text: '冷たい風が吹き抜けた。<script>alert(1)</script>' }],
+    sceneTitle: 'シーン2 廊下',
+    segments: [
+      { speaker: 'narration', text: '冷たい風が吹き抜けた。<script>alert(1)</script>' },
+      { speaker: 'npc:管理人・佐伯', text: '「お待ちしていました」' },
+    ],
   });
   const afterNar = await pl1Ws.next(
-    (m) => m.type === 'snapshot' && ((m.snapshot as JsonObj).session as JsonObj).sceneTitle === 'シーン2 ／ 廊下',
+    (m) => m.type === 'snapshot' && ((m.snapshot as JsonObj).session as JsonObj).sceneTitle === 'シーン2 廊下',
   );
   assert.equal((afterNar.snapshot as JsonObj).declarationCount, 0);
-  assert.equal(((afterNar.snapshot as JsonObj).session as JsonObj).sceneTitle, 'シーン2 ／ 廊下');
+  assert.equal(((afterNar.snapshot as JsonObj).session as JsonObj).sceneTitle, 'シーン2 廊下');
+  assert.match(String(((afterNar.snapshot as JsonObj).session as JsonObj).backgroundUrl), /^\/uploads\//);
+
+  // 設定メモ、共鳴表、場面の一覧はホストにだけ届く
+  const stateText = async (token: string) => (await api(baseUrl, `/api/rooms/${roomId}/state`, { token })).text;
+  const [hostText, plText, specText] = await Promise.all([hostToken, pl1Token, specToken].map(stateText));
+  for (const secret of ['真相メモ', '共鳴表の中身', 'sceneNames']) {
+    assert.ok(hostText!.includes(secret));
+    assert.equal(plText!.includes(secret), false);
+    assert.equal(specText!.includes(secret), false);
+  }
+  // NPCは話すまでPLに届かない
+  const npcNames = (snapshot: unknown) => ((snapshot as JsonObj).npcs as JsonObj[]).map((n) => n.name);
+  assert.deepEqual(npcNames(afterAction.snapshot), ['管理人・佐伯']);
+  assert.deepEqual(npcNames(pl2State.data), []);
+  assert.deepEqual(npcNames(afterNar.snapshot), ['管理人・佐伯']);
   const seqBeforeChecks = (afterNar.snapshot as JsonObj).lastSeq as number;
 
   // 技能判定依頼とPLロール
@@ -453,7 +481,7 @@ test('HTTP + WebSocket + SQLite 結合テスト', async (t) => {
 
   const restored = await api(baseUrl, `/api/rooms/${roomId}/state`, { token: hostToken });
   assert.equal(restored.status, 200);
-  assert.equal(((restored.data.session as JsonObj).sceneTitle), 'シーン2 ／ 廊下');
+  assert.equal(((restored.data.session as JsonObj).sceneTitle), 'シーン2 廊下');
   assert.equal((restored.data.events as JsonObj[]).length > 0, true);
 });
 

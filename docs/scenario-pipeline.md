@@ -19,7 +19,7 @@
   │
   ├─ 1. 文字抽出      テキストはそのまま、PDFは pdfjs-dist で抽出
   │
-  ├─ 2. LLM下書き     title / summary / publicHandout / npcs / mysteries
+  ├─ 2. LLM下書き     title / summary / publicHandout / npcs / scenes / mysteries
   │
   ├─ 3. 検査          スキーマ、必須項目、感情名、共鳴表の長さ
   │
@@ -61,6 +61,10 @@
   "npcs": [
     { "id": "npc_1", "name": "佐伯", "initial": "佐", "note": "設定メモ" }
   ],
+  "scenes": [
+    { "name": "灯台の入口", "note": "セッション開始時" },
+    { "name": "灯室", "note": "階段を上りきったとき" }
+  ],
   "mysteries": [
     {
       "id": "m_1",
@@ -80,7 +84,32 @@
 - `mysteries[].emotion` は `src/rules/index.ts` の `findEmotion` で見つかる名前だけを許す。見つからない怪異は除外するか、ホストが名前を直す
 - `mysteries[].resonanceTable` は空配列か6要素にする
 - `secretHandouts` のキーは、部屋作成時にPCへ割り当てるIDとして使う
-- 場面一覧と判定指定一覧は、セッション側が読む形式を決めてから `schemaVersion` を上げて追加する。v1では既存の `ScenarioSummaryItem` と同じ項目だけを扱う
+- `scenes` は背景画像を切り替える単位で、登場順に並べる。先頭がセッション開始時の場面になる
+  - `name` は背景画像のファイル名とPLの画面に使う。重複とファイル名に使えない文字は検査でエラーになる。真相や結末が分かる名前にしない
+  - `note` には、いつその場面に切り替えるかを書く。AI-DLだけが読む
+  - `scenes` を省略したJSONも読める。その場合は背景画像のファイル名が場面の一覧になる
+- 判定指定一覧は、セッション側が読む形式を決めてから `schemaVersion` を上げて追加する
+
+### 画像
+
+ホストはNPCと背景の画像を、JSONと同じ場所の `<id>` フォルダーに置く。JSONには何も書かなくてよい。
+
+```
+scenarios/
+├─ toudai_no_ka.json
+└─ toudai_no_ka/
+   ├─ npc/佐伯.png      NPCの name（または id）をファイル名にする
+   └─ bg/灯台の入口.png  scenesのnameをファイル名にする
+```
+
+- 形式はPNG、JPEG、WebP、1枚5 MBまで。読めない画像は飛ばされ、ファイル名と理由がサーバーログに出る
+- 画像はルームを作るときに `data/uploads/` へ複製される。あとから置いた画像は、作成済みのルームには反映されない
+- `npcs` にも `scenes` にもない名前の画像は読まれず、サーバーログに警告が出る
+- ルーム作成で「最初の場面名」を空欄にすると、`scenes` の先頭の場面から始まる。`scenes` がなければ「導入」になる
+- 以降は、AI-DLが `note` の条件を見て `change_scene` で切り替えるか、ホストが描写の入力欄で場面名を選ぶと切り替わる
+- NPCの画像は、そのNPCのセリフと話者の一覧に表示される。PLの画面には、最初のセリフが公開されてから出る
+- 話す《怪異》にも画像を付けるときは、`npcs` に加える
+- 場面名は複製後のURLに含まれず、PLには現在の場面の画像だけが送られる
 
 ## CLI
 

@@ -36,7 +36,8 @@ import {
   type PromptMystery,
   type PromptNpc,
 } from './prompt.ts';
-import { NARRATION_TOOL_DEFS, executeNarrationTool, searchRuleData } from './tools.ts';
+import type { ScenarioCatalogScene } from '../scenario-catalog.ts';
+import { executeNarrationTool, narrationToolDefs, searchRuleData } from './tools.ts';
 
 export type AiStatusState =
   | { busy: false }
@@ -59,6 +60,8 @@ interface ScenarioRowForAi {
   handouts_json: string;
   mysteries_json: string;
   npcs_json: string;
+  backgrounds_json: string;
+  scenes_json: string;
   custom_skills_json: string;
 }
 
@@ -136,6 +139,7 @@ export class AiDlEngine {
     customSkills: SkillDef[];
     scenarioBody: string;
     publicHandout: string;
+    scenes: ScenarioCatalogScene[];
     secretTexts: string[];
   } {
     const session = this.db
@@ -149,7 +153,7 @@ export class AiDlEngine {
     const scenario = session.scenario_id
       ? (this.db
           .prepare(
-            'SELECT body, summary, handouts_json, mysteries_json, npcs_json, custom_skills_json FROM scenarios WHERE id = ?',
+            'SELECT body, summary, handouts_json, mysteries_json, npcs_json, backgrounds_json, scenes_json, custom_skills_json FROM scenarios WHERE id = ?',
           )
           .get(session.scenario_id) as ScenarioRowForAi | undefined)
       : undefined;
@@ -246,6 +250,12 @@ export class AiDlEngine {
         : undefined,
     };
 
+    // 場面一覧のないシナリオでは、背景画像のファイル名を場面一覧として使う
+    const listedScenes = JSON.parse(scenario?.scenes_json || '[]') as ScenarioCatalogScene[];
+    const scenes = listedScenes.length > 0
+      ? listedScenes
+      : Object.keys(JSON.parse(scenario?.backgrounds_json || '{}') as Record<string, string>).map((name) => ({ name }));
+
     const dlSecretTexts = events
       .filter((e) => e.type === 'dl_secret' && typeof e.payload.text === 'string')
       .map((e) => String(e.payload.text));
@@ -257,6 +267,7 @@ export class AiDlEngine {
       customSkills,
       scenarioBody: scenario?.body ?? '',
       publicHandout,
+      scenes,
       secretTexts: [...secretHandouts.map((s) => s.text), ...dlSecretTexts],
     };
   }
@@ -481,7 +492,7 @@ export class AiDlEngine {
         for (let round = 0; round < 4; round++) {
           const res = await requestChatCompletion(dlPreset, {
             messages,
-            tools: dlPreset.supportsTools ? NARRATION_TOOL_DEFS : undefined,
+            tools: dlPreset.supportsTools ? narrationToolDefs(loaded.scenes) : undefined,
             toolChoice: dlPreset.supportsTools ? 'auto' : undefined,
             maxTokens: 1200,
             timeoutMs: 60_000,
@@ -510,6 +521,7 @@ export class AiDlEngine {
               customSkills: loaded.customSkills,
               scenarioBody: loaded.scenarioBody,
               publicHandout: loaded.publicHandout,
+              scenes: loaded.scenes,
             });
             messages.push({
               role: 'tool',

@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { findEmotion } from '../rules/index.ts';
 import type { SkillDef } from '../rules/index.ts';
+import { saveAvatarImage } from './avatars.ts';
 
 export interface ScenarioCatalogNpc {
   id: string;
@@ -19,6 +20,14 @@ export interface ScenarioCatalogMystery {
   possessionNote?: string;
 }
 
+export interface ScenarioCatalogScene {
+  name: string;
+  note?: string;
+}
+
+// 場面名は背景画像のファイル名にもなるので、Windowsで使えない文字を禁じる
+export const SCENE_NAME_FORBIDDEN = /[\\/:*?"<>|]/g;
+
 export interface ScenarioCatalogEntry {
   schemaVersion: 1;
   id: string;
@@ -28,6 +37,7 @@ export interface ScenarioCatalogEntry {
   publicHandout: string;
   secretHandouts: Record<string, string>;
   npcs: ScenarioCatalogNpc[];
+  scenes: ScenarioCatalogScene[];
   mysteries: ScenarioCatalogMystery[];
   customSkills: SkillDef[];
   licenseNote: string;
@@ -106,6 +116,22 @@ export function validateScenarioCatalog(
     });
   }
 
+  // 場面一覧を足す前に変換したJSONも読めるよう、省略を許す
+  const scenes: ScenarioCatalogScene[] = [];
+  if (raw.scenes !== undefined && !Array.isArray(raw.scenes)) {
+    errors.push('scenes は配列にしてください');
+  } else {
+    (raw.scenes ?? []).forEach((item: unknown, i: number) => {
+      const scene = isObject(item) ? item : {};
+      const name = asText(scene.name).normalize('NFC');
+      const note = asText(scene.note);
+      if (!name) errors.push(`scenes[${i}].name が空です`);
+      else if (name.search(SCENE_NAME_FORBIDDEN) >= 0) errors.push(`scenes[${i}].name (${name}) にファイル名で使えない文字があります`);
+      else if (scenes.some((s) => s.name === name)) errors.push(`scenes[${i}].name (${name}) が重複しています`);
+      scenes.push({ name, ...(note ? { note } : {}) });
+    });
+  }
+
   const mysteries: ScenarioCatalogMystery[] = [];
   if (!Array.isArray(raw.mysteries)) {
     errors.push('mysteries は配列にしてください');
@@ -165,6 +191,7 @@ export function validateScenarioCatalog(
       publicHandout,
       secretHandouts,
       npcs,
+      scenes,
       mysteries,
       customSkills,
       licenseNote,
@@ -205,6 +232,40 @@ export function loadScenarioCatalog(
     entries.push(parsed.entry);
   }
   return entries.sort((a, b) => a.title.localeCompare(b.title, 'ja'));
+}
+
+// scenarios/<id>/npc/<NPC名>.png と bg/<場面名>.png をuploadsへ複製する。元のファイル名は場面名のネタバレになるためURLに出さない
+export function importScenarioImages(
+  catalogDir: string,
+  entry: ScenarioCatalogEntry,
+  uploadsDir: string,
+  warn: (message: string) => void = (message) => console.warn(message),
+): { npcs: ScenarioCatalogNpc[]; backgrounds: Record<string, string> } {
+  const importDir = (sub: string, isUsed: (name: string) => boolean): Record<string, string> => {
+    const dir = join(catalogDir, entry.id, sub);
+    const urls: Record<string, string> = {};
+    if (!existsSync(dir)) return urls;
+    for (const file of readdirSync(dir).sort()) {
+      if (!/\.(png|jpe?g|webp)$/i.test(file)) continue;
+      const name = file.replace(/\.[^.]+$/, '').normalize('NFC').trim();
+      try {
+        if (!isUsed(name)) throw new Error('シナリオのJSONに同じ名前がありません');
+        urls[name] = saveAvatarImage(uploadsDir, readFileSync(join(dir, file))).url;
+      } catch (err) {
+        warn(`[scenario-images] ${entry.id}/${sub}/${file}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return urls;
+  };
+  const nameOf = (npc: ScenarioCatalogNpc): string => npc.name.normalize('NFC');
+  const avatars = importDir('npc', (name) => entry.npcs.some((n) => nameOf(n) === name || n.id === name));
+  return {
+    npcs: entry.npcs.map((n) => {
+      const avatarUrl = avatars[nameOf(n)] ?? avatars[n.id];
+      return avatarUrl ? { ...n, avatarUrl } : n;
+    }),
+    backgrounds: importDir('bg', (name) => entry.scenes.length === 0 || entry.scenes.some((s) => s.name === name)),
+  };
 }
 
 export function toScenarioCatalogItem(entry: ScenarioCatalogEntry): ScenarioCatalogItem {
@@ -250,5 +311,13 @@ export function assertScenarioCatalogRules(): void {
   }
   if (validateScenarioCatalog({ ...base, mysteries: [{ ...base.mysteries[0], resonanceTable: ['1', '2'] }] }).errors.length === 0) {
     throw new Error('共鳴表の長さ違いを検出できません');
+  }
+  if (validateScenarioCatalog({ ...base, scenes: [{ name: '森', note: '最初' }, { name: '水辺' }] }).errors.length !== 0) {
+    throw new Error('正常な場面一覧が検査に通りません');
+  }
+  for (const scenes of [{}, [{ name: '' }], [{ name: '森/奥' }], [{ name: '森' }, { name: '森' }]]) {
+    if (validateScenarioCatalog({ ...base, scenes }).errors.length === 0) {
+      throw new Error(`不正な場面一覧を検出できません: ${JSON.stringify(scenes)}`);
+    }
   }
 }

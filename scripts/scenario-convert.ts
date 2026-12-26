@@ -76,7 +76,7 @@ async function main(): Promise<number> {
     });
     mkdirSync(dirname(out), { recursive: true });
     writeFileSync(out, `${JSON.stringify(entry, null, 2)}\n`, 'utf8');
-    console.log(`変換しました: ${out}（${entry.title} / NPC ${entry.npcs.length} / 怪異 ${entry.mysteries.length}）`);
+    console.log(`変換しました: ${out}（${entry.title} / NPC ${entry.npcs.length} / 場面 ${entry.scenes.length} / 怪異 ${entry.mysteries.length}）`);
     return 0;
   } catch (err) {
     console.error(`変換に失敗しました: ${err instanceof Error ? err.message : String(err)}`);

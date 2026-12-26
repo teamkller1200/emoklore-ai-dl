@@ -1,4 +1,5 @@
 import { findEmotion } from '../../rules/index.ts';
+import { SCENE_NAME_FORBIDDEN } from '../scenario-catalog.ts';
 import { requestChatCompletion } from './client.ts';
 import { parseJsonRelaxed } from './parser.ts';
 import type { LlmRuntimeConfig } from './presets.ts';
@@ -8,14 +9,17 @@ export interface ScenarioDraft {
   summary: string;
   publicHandout: string;
   npcs: Array<{ id: string; name: string; initial: string; note?: string }>;
+  scenes: Array<{ name: string; note?: string }>;
   mysteries: Array<{ id: string; name: string; emotion: string; resonanceTable: string[]; possessionNote?: string }>;
 }
 
 const SYSTEM = `あなたはTRPGシナリオの整理係です。与えられたシナリオ本文から、次のJSONオブジェクトだけを返してください。説明文やコードフェンスは付けません。
-{"title":"題名","summary":"舞台・推奨人数・想定時間を1〜3文で","publicHandout":"全PLに最初に見せてよい導入文","npcs":[{"name":"名前","note":"設定メモ"}],"mysteries":[{"name":"怪異名","emotion":"感情名","resonanceTable":["1の出目","2の出目","3の出目","4の出目","5の出目","6の出目"],"possessionNote":"憑依時の扱い"}]}
+{"title":"題名","summary":"舞台・推奨人数・想定時間を1〜3文で","publicHandout":"全PLに最初に見せてよい導入文","npcs":[{"name":"名前","note":"設定メモ"}],"scenes":[{"name":"場面名","note":"いつこの場面に切り替えるか"}],"mysteries":[{"name":"怪異名","emotion":"感情名","resonanceTable":["1の出目","2の出目","3の出目","4の出目","5の出目","6の出目"],"possessionNote":"憑依時の扱い"}]}
 規則:
 - 本文に書かれていないことは作らない。見つからない項目は、文字列なら空文字、配列なら空配列にする
 - publicHandout には、PLに隠すべき真相や秘密を入れない
+- scenes は背景画像を切り替える単位で、場所や景色が変わるごとに1つ、登場順に書く。最初の要素はセッション開始時の場面にする
+- scenes の name はPLの画面に出るので、15文字以内の場所の名前にし、真相や結末が分かる言葉を入れない
 - emotion は本文に感情の名前があるときだけ書く。なければ空文字にする
 - resonanceTable は本文に6段階の表があるときだけ6要素で書く。なければ空配列にする`;
 
@@ -36,6 +40,11 @@ export function normalizeScenarioDraft(raw: unknown, fallbackTitle: string): Sce
       initial: n.name.slice(0, 1),
       ...(n.note ? { note: n.note } : {}),
     }));
+
+  const scenes = list(obj.scenes)
+    .map((s) => ({ name: asText(s.name).normalize('NFC').replace(SCENE_NAME_FORBIDDEN, ' ').trim(), note: asText(s.note) }))
+    .filter((s, i, all) => s.name && all.findIndex((x) => x.name === s.name) === i)
+    .map((s) => ({ name: s.name, ...(s.note ? { note: s.note } : {}) }));
 
   const mysteries = list(obj.mysteries)
     .map((m) => ({
@@ -58,6 +67,7 @@ export function normalizeScenarioDraft(raw: unknown, fallbackTitle: string): Sce
     summary: asText(obj.summary),
     publicHandout: asText(obj.publicHandout),
     npcs,
+    scenes,
     mysteries,
   };
 }
@@ -74,7 +84,7 @@ export async function draftScenarioFromText(
       { role: 'system', content: SYSTEM },
       { role: 'user', content: clipped },
     ],
-    maxTokens: 2000,
+    maxTokens: 3000,
     timeoutMs: 180_000,
   });
   const parsed = parseJsonRelaxed(res.content);

@@ -41,7 +41,7 @@ export function LobbyView(props: LobbyViewProps) {
 
   // ルーム作成
   const [roomTitle, setRoomTitle] = useState('');
-  const [sceneTitle, setSceneTitle] = useState('導入');
+  const [sceneTitle, setSceneTitle] = useState('');
   const [createPass, setCreatePass] = useState('');
   const [quickstart, setQuickstart] = useState(false);
   const [selectedScenarioId, setSelectedScenarioId] = useState('');
@@ -93,7 +93,7 @@ export function LobbyView(props: LobbyViewProps) {
     try {
       const res = await api.createRoom({
         title: roomTitle.trim(),
-        sceneTitle: sceneTitle.trim() || '導入',
+        sceneTitle: sceneTitle.trim(),
         passphrase: createPass,
         quickstart,
         scenarioId: selectedScenarioId,
@@ -401,7 +401,7 @@ export function LobbyView(props: LobbyViewProps) {
               </label>
               <label className="label">
                 最初の場面名
-                <input className="input" value={sceneTitle} onChange={(e) => setSceneTitle(e.target.value)} />
+                <input className="input" value={sceneTitle} onChange={(e) => setSceneTitle(e.target.value)} placeholder="空欄なら、シナリオの最初の場面" />
               </label>
               <label className="label">
                 合言葉（任意）

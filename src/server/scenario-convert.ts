@@ -89,6 +89,7 @@ export async function convertScenarioSource(
     publicHandout: draft.publicHandout,
     secretHandouts: {},
     npcs: draft.npcs,
+    scenes: draft.scenes,
     mysteries: draft.mysteries,
     customSkills: [],
     licenseNote: options.licenseNote ?? '',

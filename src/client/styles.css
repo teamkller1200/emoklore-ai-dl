@@ -324,6 +324,12 @@ textarea:focus-visible {
   scrollbar-color: var(--border-strong) transparent;
 }
 
+/* 要素自体に固定されるので、ログをスクロールしても背景は動かない */
+.main-log.has-background {
+  background-position: center;
+  background-size: cover;
+}
+
 .main-log::-webkit-scrollbar {
   width: 8px;
 }

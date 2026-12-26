@@ -16,6 +16,7 @@ import { appendEvent, rebuildSessionState, setSessionState } from '../events.ts'
 import type { ParsedToolCall, ToolDefinition } from './client.ts';
 import { upsertMemory } from './memory.ts';
 import type { PromptMember } from './prompt.ts';
+import type { ScenarioCatalogScene } from '../scenario-catalog.ts';
 
 export const NARRATION_TOOL_DEFS: ToolDefinition[] = [
   {
@@ -195,6 +196,29 @@ export const NARRATION_TOOL_DEFS: ToolDefinition[] = [
   },
 ];
 
+// シナリオの場面一覧にある場面へだけ切り替えられる。一覧がなければツール自体を渡さない
+export function narrationToolDefs(scenes: readonly ScenarioCatalogScene[]): ToolDefinition[] {
+  if (scenes.length === 0) return NARRATION_TOOL_DEFS;
+  return [
+    ...NARRATION_TOOL_DEFS,
+    {
+      type: 'function',
+      function: {
+        name: 'change_scene',
+        description: [
+          '現在の場面と背景画像を切り替える。次の一覧の条件に当てはまり、現在の場面と違うときに、描写と合わせて必ず呼ぶ。',
+          ...scenes.map((s) => `- ${s.name}${s.note ? `: ${s.note}` : ''}`),
+        ].join('\n'),
+        parameters: {
+          type: 'object',
+          properties: { scene: { type: 'string', enum: scenes.map((s) => s.name) } },
+          required: ['scene'],
+        },
+      },
+    },
+  ];
+}
+
 export interface ToolExecutionContext {
   db: DatabaseSync;
   sessionId: string;
@@ -204,6 +228,7 @@ export interface ToolExecutionContext {
   customSkills: SkillDef[];
   scenarioBody: string;
   publicHandout: string;
+  scenes: ScenarioCatalogScene[];
 }
 
 const VALID_CONDITIONS = new Set<Condition>(['気絶', '失神', '心肺停止', '死亡', '逸脱', '憑依']);
@@ -493,6 +518,15 @@ export function executeNarrationTool(
       { ability: args.initiative_ability, plusSkill: args.plus_skill, endCondition: args.end_condition },
       { aiTurnId: ctx.aiTurnId },
     );
+  }
+
+  if (call.name === 'change_scene') {
+    const sceneTitle = String(args.scene ?? '').normalize('NFC').trim();
+    if (!ctx.scenes.some((s) => s.name === sceneTitle)) return { ok: false, error: `場面が見つかりません: ${sceneTitle}` };
+    if (sceneTitle !== rebuilt.sceneTitle) {
+      appendEvent(ctx.db, ctx.sessionId, 'scene_changed', { aiTurnId: ctx.aiTurnId, sceneTitle });
+    }
+    return { ok: true, sceneTitle };
   }
 
   if (call.name === 'end_round') {

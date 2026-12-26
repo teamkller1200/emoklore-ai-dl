@@ -12,7 +12,7 @@ import {
   stripTtsTags,
 } from './parser.ts';
 import { formatRoundDirective, type PromptMember } from './prompt.ts';
-import { executeNarrationTool, searchRuleData } from './tools.ts';
+import { executeNarrationTool, narrationToolDefs, searchRuleData } from './tools.ts';
 
 function createSeededSession() {
   const db = openDatabase(':memory:');
@@ -203,7 +203,18 @@ test('executeNarrationTool はダメージ・回復・MP・状態・ラウンド
     customSkills: [],
     scenarioBody: '書斎には古い日記がある。\n\n地下室には真鍮の鍵が隠されている。',
     publicHandout: '全員に届く導入メモ',
+    scenes: [{ name: '書斎' }, { name: '地下室', note: '鍵を開けて降りたとき' }],
   };
+
+  // 場面の切り替えは場面一覧にある場面だけ
+  const changeScene = (scene: string) =>
+    executeNarrationTool({ id: '0', name: 'change_scene', rawArguments: '{}', args: { scene } }, baseCtx).ok;
+  assert.equal(changeScene('屋上'), false);
+  assert.equal(changeScene('地下室'), true);
+  assert.equal(rebuildSessionState(db, 's1').sceneTitle, '地下室');
+  const sceneTool = (scenes: typeof baseCtx.scenes) => narrationToolDefs(scenes).find((t) => t.function.name === 'change_scene');
+  assert.equal(sceneTool([]), undefined);
+  assert.match(sceneTool(baseCtx.scenes)!.function.description ?? '', /地下室: 鍵を開けて降りたとき/);
 
   // 半分以上ダメージで気絶判定フラグが立つ
   const dmgHalf = executeNarrationTool(

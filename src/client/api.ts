@@ -262,6 +262,7 @@ export interface RoomSnapshot {
     id: string;
     title: string;
     sceneTitle: string;
+    backgroundUrl: string | null;
     state: 'prep' | 'rules' | 'playing' | 'ended';
     quickstart: boolean;
     hostPlayerId: string;
@@ -278,8 +279,9 @@ export interface RoomSnapshot {
     summary: string;
     body: string;
     licenseNote: string;
+    sceneNames: string[];
   };
-  mysteries: ScenarioMystery[];
+  mysteries?: ScenarioMystery[];
   npcs: ScenarioNpc[];
   customSkills: SkillDef[];
   handouts: {

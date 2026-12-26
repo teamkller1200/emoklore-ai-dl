@@ -756,7 +756,15 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
             </section>
           )}
 
-          <section aria-label="メインログ" className="main-log">
+          <section
+            aria-label="メインログ"
+            className={`main-log ${snapshot.session.backgroundUrl ? 'has-background' : ''}`}
+            style={
+              snapshot.session.backgroundUrl
+                ? { backgroundImage: `linear-gradient(rgb(18 18 18 / 75%), rgb(18 18 18 / 75%)), url("${snapshot.session.backgroundUrl}")` }
+                : undefined
+            }
+          >
             {error && <div className="error-box">{error}</div>}
             {notice && <div className="stat-log-card" style={{ borderColor: 'var(--gold)', color: 'var(--gold)' }}>{notice}</div>}
             {snapshot.stopped && (
@@ -1593,7 +1601,10 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
               <div className="card">
                 <label className="label">
                   場面名（変更する場合）
-                  <input className="input" value={narScene} onChange={(e) => setNarScene(e.target.value)} placeholder={snapshot.session.sceneTitle} />
+                  <input className="input" list="scene-names" value={narScene} onChange={(e) => setNarScene(e.target.value)} placeholder={snapshot.session.sceneTitle} />
+                  <datalist id="scene-names">
+                    {snapshot.scenario?.sceneNames.map((name) => <option key={name} value={name} />)}
+                  </datalist>
                 </label>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <label className="label" style={{ flex: 1 }}>
