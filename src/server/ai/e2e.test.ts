@@ -340,6 +340,7 @@ test('AI-DL E2E: プリセット・接続テスト・gate再試行・ツール�
     // 秘匿ハンドアウトの中身は全体向けの描写に渡さない
     assert.equal(String(msgs[0]?.content).includes('蒼い鍵'), false);
     if (String(msgs[0]?.content).includes('場面係')) return { content: '{"scenes":{"佐倉 遥":"書斎"}}' };
+    if (String(msgs[0]?.content).includes('進行係')) return { content: '{"gauge":null}' };
     const lastRole = String(msgs[msgs.length - 1]?.role ?? '');
     if (lastRole === 'tool') {
       return {
@@ -577,6 +578,7 @@ test('AI-DL E2E: チャット送信でAI-DLへ渡り、生成中は受け付け�
     if (who) return { content: JSON.stringify({ check: 'skill', character: who, skills: ['聞き耳'] }) };
     // 判定のあとに、移動できたPCだけの場面が変わる
     if (user.includes('いまいる場面')) return { content: '{"scenes":{"佐倉 遥":"右の部屋","黒田 誠":"廊下"}}' };
+    if (user.includes('数える数値')) return { content: '{"gauge":{"name":"灯の数","start":0,"goal":3,"base":"3","plus_successes":false,"needs_success":false}}' };
     return { content: '{"segments":[{"speaker":"narration","text":"全員分の描写です。"}]}' };
   });
   pl1Ws.send({ type: 'chat', kind: 'action', text: '右の部屋で耳を澄ます' });
@@ -594,6 +596,10 @@ test('AI-DL E2E: チャット送信でAI-DLへ渡り、生成中は受け付け�
   await waitIdle();
   const sceneOf = async (token: string) => ((await api(baseUrl, `/api/rooms/${roomId}/state`, { token })).data.session as JsonObj).sceneTitle;
   assert.deepEqual([await sceneOf(pl1Token), await sceneOf(pl2Token)], ['右の部屋', '廊下']);
+  // 判定を重ねる場面の数値はサーバーが進め、届いたら先へ進むよう描写に指示する
+  assert.match(JSON.stringify(mock.requests.at(-1)), /「灯の数」が3に届き/);
+  const gauges = ((await api(baseUrl, `/api/rooms/${roomId}/state`, { token: pl1Token })).data.events as JsonObj[]).filter((e) => e.type === 'gauge_changed');
+  assert.deepEqual(gauges.map((e) => (e.payload as JsonObj).after), [3]);
 
   // 描写に書き写された共鳴判定の行は表示されず、その場にいるPCだけに依頼される。振った直後の書き写しでは依頼しない
   mock.setHandler((body) => {
@@ -666,15 +672,28 @@ test('AI-DL E2E: チャット送信でAI-DLへ渡り、生成中は受け付け�
   assert.equal(pl2Ws.queue.some((m) => JSON.stringify(m).includes('ひみつの返答です。')), false);
   await waitIdle();
 
-  // ルール質問は判定待ち中でも回答され、isRuleAnswer が付く
+  // ルール質問は判定待ち中でも回答され、isRuleAnswer が付く。ルールブックがあれば、LLMが選んだ節を渡し、根拠の節名を付ける
+  writeFileSync(join(dir, 'rulebook.json'), JSON.stringify([
+    { title: '架空の章 > 天気', text: '晴れの説明' },
+    { title: '架空の章 > 判定値', text: '判定値の説明' },
+  ]));
+  mock.setHandler((body) => {
+    const sys = String((body.messages as JsonObj[])[0]!.content);
+    if (sys.includes('索引係')) return { content: '{"refs":[2, 99]}' };
+    return { content: '{"segments":[{"speaker":"narration","text":"ルール回答です。"}],"refs":[1]}' };
+  });
   hostWs.send({ type: 'request_check', kind: 'skill', targetPlayerId: (pl1Reg.data.player as JsonObj).id, skillId: 'kikimimi', reason: '確認' });
   await pl1Ws.next((m) => m.type === 'snapshot' && ((m.snapshot as JsonObj).pendingChecks as JsonObj[]).length === 1);
   pl2Ws.send({ type: 'chat', kind: 'rule_question', text: '判定値の計算方法は？' });
   const ruleSnap = await pl2Ws.next((m) => hasText(m, 'ルール回答です。'));
-  const ruleEv = ((ruleSnap.snapshot as JsonObj).events as JsonObj[]).find(
+  const ruleEv = ((ruleSnap.snapshot as JsonObj).events as JsonObj[]).findLast(
     (e) => e.type === 'dl_narration' && (e.payload as JsonObj).isRuleAnswer === true,
   );
-  assert.ok(ruleEv);
+  assert.match(JSON.stringify(ruleEv!.payload), /ルール回答です。\\n参照: 架空の章 > 判定値/);
+  const rulePrompt = JSON.stringify(mock.requests.at(-1));
+  assert.match(rulePrompt, /判定値の説明/);
+  assert.match(rulePrompt, /完全一致:∞共鳴Lv×2/);
+  assert.doesNotMatch(rulePrompt, /晴れの説明|現在の場面|シナリオ本文/);
   assert.doesNotMatch(JSON.stringify(mock.requests.at(-1)), /実は鍵を持っています|ひみつの返答です/);
   await waitIdle();
 

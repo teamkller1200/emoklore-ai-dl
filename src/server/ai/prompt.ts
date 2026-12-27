@@ -76,7 +76,6 @@ export interface PromptContext {
   softenStop?: boolean;
   regenerateReminder?: string;
   secretReplyTo?: { playerId: string; playerName: string; characterName: string | null };
-  ruleQuestion?: { playerName: string; characterName: string | null; text: string; ruleContext: string };
 }
 
 export function estimateTokens(text: string): number {
@@ -180,11 +179,18 @@ function formatNpcs(npcs: readonly PromptNpc[]): string {
   ].join('\n');
 }
 
+// 抜粋では結末や勝利条件が抜けて話を終えられなくなるため、コンテキストの半分に収まる本文は全文を渡す
+function scenarioBodyFor(ctx: PromptContext, currentScene: string, recentText: string, maxChars: number): string {
+  return estimateTokens(ctx.scenarioBody) <= ctx.contextLength / 2
+    ? ctx.scenarioBody.trim()
+    : formatScenarioBodyExcerpt(ctx.scenarioBody, currentScene, recentText, maxChars);
+}
+
 function formatScenarioBodyExcerpt(body: string, sceneTitle: string, recentText: string, maxChars: number): string {
   const trimmed = body.trim();
   if (!trimmed) return '';
   if (trimmed.length <= maxChars) return trimmed;
-  const paragraphs = trimmed.split(/\n{2,}/).filter((p) => p.trim());
+  const paragraphs = trimmed.split(/(?:\r?\n){2,}/).filter((p) => p.trim());
   const terms = [...new Set(`${sceneTitle} ${recentText}`.match(/[一-龠々ァ-ヴー]{2,8}/g) ?? [])];
   const scored = paragraphs.map((p, idx) => {
     let score = idx === 0 ? 10 : 0;
@@ -265,6 +271,9 @@ export function formatEventForPrompt(ev: SessionEventRecord): string | null {
   if (ev.type === 'stop_signal') {
     return '【配慮】ストップが押されました（表現を和らげて進行）';
   }
+  if (ev.type === 'gauge_changed') {
+    return `【進み具合】${String(p.name)} ${String(p.before)}→${String(p.after)}（目標${String(p.goal)}${p.reached ? '、達成' : ''}）`;
+  }
   if (ev.type === 'round_started') {
     return `【ラウンド開始】能力値:${String(p.initiativeAbility ?? '')} 終了条件:${String(p.endCondition ?? '')}`;
   }
@@ -284,6 +293,65 @@ export function visibleLogs(events: readonly SessionEventRecord[], playerId?: st
     .filter((ev) => ev.visibleTo === null || ev.visibleTo === playerId)
     .map(formatEventForPrompt)
     .filter((l): l is string => Boolean(l));
+}
+
+function previousRuleTalk(ctx: PromptContext): string {
+  const lines = ctx.events
+    .filter((ev) => ev.payload.kind === 'rule_question' || ev.payload.isRuleAnswer === true)
+    .map(formatEventForPrompt)
+    .slice(-5, -1); // 最後は、いま答える質問
+  return lines.length > 0 ? `## これまでの質問と答え\n${lines.join('\n')}\n\n` : '';
+}
+
+// 質問と違う言葉で書かれた節も見つけるため、単語の検索ではなくLLMに節を選ばせる
+export function buildRulePickMessages(ctx: PromptContext, question: string, titles: readonly string[]): ChatMessage[] {
+  return [
+    {
+      role: 'system',
+      content: `あなたはTRPGのルールブックの索引係です。質問に答えるために読むべき節を、下の一覧から関係の深い順に最大6個選び、番号だけをJSONで返してください。質問と節の言葉が違っても、意味で選んでください。関係する節がなければ [] にしてください。
+次のJSONだけを出力する: {"refs":[1,2]}
+
+${titles.map((t, i) => `${i + 1} ${t}`).join('\n')}`,
+    },
+    { role: 'user', content: `${previousRuleTalk(ctx)}質問: ${question}` },
+  ];
+}
+
+// ルール質問への回答。答えは全員に見えるため、シナリオと記憶は渡さない
+export function buildRuleAnswerMessages(
+  ctx: PromptContext,
+  question: { characterName: string | null; text: string },
+  ruleData: string,
+  sections: ReadonlyArray<{ title: string; text: string }>,
+): ChatMessage[] {
+  const asker = ctx.members.filter((m) => m.character && m.character.name === question.characterName);
+  return [
+    {
+      role: 'system',
+      content: [
+        `あなたはTRPG『エモクロアTRPG』のルールを初心者に教える案内役です。
+- 渡された「ルールの数値」と「ルールブック」に書かれていることだけで答える。食い違うときは「ルールの数値」を優先する
+- 書かれていないことは推測せず、「ルールブックでは見つかりませんでした。ホストに確認してください」と答える
+- 結論を最初に書き、全体を300字以内にする。原文を写さず、自分の言葉で説明する
+- 日本語だけで書く。Markdownの記号は使わない
+- 物語の展開、秘密、シナリオの内容を聞かれたら、ルール質問では答えられないと伝える
+
+次のJSONオブジェクトだけを出力する。refs には、答えの根拠にした「ルールブック」の節の番号だけを入れる。使っていなければ [] にする。
+{"segments":[{"speaker":"narration","text":"答え"}],"refs":[1]}`,
+        `## ルールの数値\n${ruleData}`,
+        ctx.quickstart ? '## このセッションの設定\nクイックスタート有効（ベース技能と〈∞共鳴〉だけで遊ぶ。共鳴感情の一致は使わない）' : '',
+        ctx.houseRules ? `## ハウスルール（最優先）\n${ctx.houseRules}` : '',
+        asker.length > 0 ? buildPcSummaryBlock(asker, ctx.customSkills, false) : '',
+        `## ルールブック\n${sections.map((s, i) => `[${i + 1}] ${s.title}\n${s.text}`).join('\n\n') || '（該当する節なし）'}`,
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+    },
+    {
+      role: 'user',
+      content: `${previousRuleTalk(ctx)}## ルール質問への回答\n次の質問に、指定したJSONだけで答えてください。\n質問: ${question.text}`,
+    },
+  ];
 }
 
 export function formatRoundDirective(round: RoundView): string {
@@ -348,14 +416,87 @@ ${formatSceneList(ctx.scenes)}`,
   ];
 }
 
+// 判定を重ねて進める数値。1回の判定ごとに base を足し、plusSuccesses なら成功数も足す
+export interface Gauge {
+  name: string;
+  before: number;
+  after: number;
+  goal: number;
+  reached: boolean;
+  base: string;
+  plusSuccesses: boolean;
+  needsSuccess: boolean;
+}
+
+// 名前ごとに最後の値を返す
+export function currentGauges(events: readonly SessionEventRecord[]): Gauge[] {
+  const byName = new Map<string, Gauge>();
+  for (const ev of events) if (ev.type === 'gauge_changed') byName.set(String(ev.payload.name), ev.payload as unknown as Gauge);
+  return [...byName.values()];
+}
+
+// 数えさせないと、シナリオの終了条件に届いたかを誰も判断できず、同じ展開をくり返す（spec.md 6.7節）
+export function buildProgressMessages(ctx: PromptContext): ChatMessage[] {
+  const recentLogs = recentPublicLogs(ctx);
+  const active = currentGauges(ctx.events).filter((g) => !g.reached);
+  return [
+    {
+      role: 'system',
+      content: `あなたは『エモクロアTRPG』の進行係です。描写は書きません。
+シナリオには「怪異の共鳴レベルを10にすると勝利」「合計3成功するまで判定をくり返す」「敵のHPを0にする」のように、判定を何回か重ねて数値が決まった値に届くと先へ進む場面があります。いま進めている場面がそれに当たるかと、数値の数え方を、次のJSONオブジェクトだけで答えます。前後に説明やコードフェンスを付けません。
+
+{"section":"最後の戦い","condition":"怪異の共鳴レベルを10にする","gauge":{"name":"怪異の共鳴レベル","start":1,"goal":10,"base":"1D3","plus_successes":true,"needs_success":false}}
+{"section":"金庫","condition":"合計3成功するまで判定する","gauge":{"name":"金庫の解錠","start":0,"goal":3,"base":"0","plus_successes":true,"needs_success":false}}
+{"section":"聞き込み","condition":"なし","gauge":null}
+
+決め方:
+- section には、直前の判定が行われた場面の見出しを、シナリオ本文から選んで書く。会話が見出しの内容まで進んでいれば、その見出しを選ぶ
+- condition には、その見出しの下に書かれた、数値を重ねる条件を短く写す。なければ "なし"
+- いま進めている場面に、数値を重ねる条件がシナリオに書かれていなければ {"gauge":null}。1回の判定で結果が決まる場面も null。条件を自分で作らない
+- 直前の判定の成功と失敗は、答えに影響しない。失敗していても、数値を重ねる場面なら数え方を答える
+- name は数えるものの名前。PLに見せるため、真相や結末が分かる言葉を入れない。同じ種類の場面が何回もあるときは「骨拾い2回目」のように区別する
+- goal はシナリオに書かれた値。HPなど減るものは「受けたダメージの合計」として数え、goal を最大値にする
+- start は数え始める前の値。シナリオに書かれていなければ、共鳴レベルは1、それ以外は0
+- base は、PCの判定1回ごとに増える量。数か「1D3」の形で書く。怪異が自分で行う共鳴判定の上昇値もここに書く。「合計3成功するまで」のように成功数だけを合計する場面なら "0"
+- plus_successes は、PCの成功数も足すなら true
+- needs_success は、PCの判定が失敗したら増えないなら true。失敗しても base が増えるなら false
+- PCの共鳴レベル、HP、MPは別に管理しているので数えない
+
+## シナリオ本文
+${scenarioBodyFor(ctx, pcScenes(ctx).label, recentLogs.slice(-4).join('\n'), 3000)}`,
+    },
+    {
+      role: 'user',
+      content: `${recentLogs.join('\n')}\n\n現在の場面: ${pcScenes(ctx).label}
+数えている途中のもの: ${active.map((g) => `${g.name} ${g.after}/${g.goal}（続きなら同じ name を使う）`).join('、') || 'なし'}
+
+いまの場面で数える数値のJSONオブジェクトだけを出力してください。`,
+    },
+  ];
+}
+
+// 達成の指示は、達成後の最初の描写にだけ渡す
+export function formatGaugeDirective(events: readonly SessionEventRecord[]): string {
+  const last = events.findLastIndex((e) => e.type === 'gauge_changed');
+  if (last < 0) return '';
+  const g = events[last]!.payload as unknown as Gauge;
+  if (!g.reached) {
+    return `【進み具合】「${g.name}」は${g.after}/${g.goal}。まだ届いていない。何をすれば進むかをPLに分かるように示し、前と違う描写で進んだ手応えを伝える。数値と「進み具合」の文字は画面に別に出るので、描写に書かない。`;
+  }
+  const described = events.slice(last).some((e) => e.type === 'dl_narration' && e.payload.isRuleAnswer !== true);
+  return described
+    ? ''
+    : `【進み具合・最優先】「${g.name}」が${g.goal}に届き、この場面の条件を満たした。同じ判定や頼みごとをくり返さず、シナリオで条件を満たしたときに進むと書かれている展開を、いま描写する。`;
+}
+
 export function buildGateMessages(ctx: PromptContext, target?: string): ChatMessage[] {
   const pcNames = ctx.members.map((m) => m.character?.name).filter((n): n is string => Boolean(n));
   const npcNames = ctx.npcs.map((n) => n.name);
   const currentScene = pcScenes(ctx).label;
   const recentLogs = recentPublicLogs(ctx);
 
-  const scenarioExcerpt = formatScenarioBodyExcerpt(
-    ctx.scenarioBody,
+  const scenarioExcerpt = scenarioBodyFor(
+    ctx,
     currentScene,
     recentLogs.slice(-4).join('\n'),
     3000,
@@ -444,6 +585,7 @@ export function buildNarrationMessages(ctx: PromptContext): ChatMessage[] {
 - シナリオ本文の「★共鳴判定(強度…)」まで描写が進んだら、その行だけを最後の区切りに書いて止める。サーバーが画面から除き、判定を依頼する。成功・失敗の描写は書かない
 - それ以外の、※や▼の行、技能名、強度など、DL向けの指示は描写に書かない
 - 前回の【DL】のあとに行動宣言が複数ある場合は、全員分の結果を描写する
+- 直近のログの【DL】と同じセリフ、仕草、展開をくり返さない。毎回、新しい情報か変化を1つ以上入れて場面を先へ進める
 - ファンブルやダメージ、MP消費、状態付与、秘密送信、情報公開、記憶すべき事実はツールで反映する
 - ${ctx.quickstart ? 'クイックスタート有効（ベース技能と〈∞共鳴〉のみで進行）' : '通常ルール'}${ctx.houseRules ? `\n- ハウスルール: ${ctx.houseRules}` : ''}`;
 
@@ -463,8 +605,8 @@ export function buildNarrationMessages(ctx: PromptContext): ChatMessage[] {
   const recentRaw = visibleLogs(ctx.events, replyTo);
 
   const { label: currentScene, split } = pcScenes(ctx);
-  const scenarioExcerpt = formatScenarioBodyExcerpt(
-    ctx.scenarioBody,
+  const scenarioExcerpt = scenarioBodyFor(
+    ctx,
     currentScene,
     recentRaw.slice(-6).join('\n'),
     3600,
@@ -527,9 +669,11 @@ export function buildNarrationMessages(ctx: PromptContext): ChatMessage[] {
   if (ctx.extraDirective?.trim()) {
     directives.push(`【ホストからの追加指示】${ctx.extraDirective.trim()}`);
   }
-  if (ctx.round && !ctx.secretReplyTo && !ctx.ruleQuestion) {
+  if (ctx.round && !ctx.secretReplyTo) {
     directives.push(formatRoundDirective(ctx.round));
   }
+  const gaugeDirective = ctx.secretReplyTo ? '' : formatGaugeDirective(ctx.events);
+  if (gaugeDirective) directives.push(gaugeDirective);
   if (ctx.softenStop) {
     directives.push(
       '【重要・配慮】直前の展開に対してストップが押されました。押した人の名前には触れず、直前の表現や展開を和らげて穏やかに言い直してください。',
@@ -544,19 +688,13 @@ export function buildNarrationMessages(ctx: PromptContext): ChatMessage[] {
       `【秘密メッセージへの個別返信】直前の発言は ${who}（PL: ${ctx.secretReplyTo.playerName}）からの秘密メッセージです。秘密の内容を他のPLへ漏らさず、このPL本人だけに向けた簡潔な返答をJSONで返してください。`,
     );
   }
-  if (ctx.ruleQuestion) {
-    directives.push(
-      `【ルール質問への回答】直前の発言はルールについての質問（「${ctx.ruleQuestion.text}」）です。物語の進行やPCの行動は進めず、以下のルール数値データに基づいて簡潔・正確に日本語で回答してください（speaker は "narration" の1要素で返す）。\n${ctx.ruleQuestion.ruleContext}`,
-    );
-  }
-
   // 開始前のルール質問しか記録がなければ、まだ物語は始まっていない
   const started = ctx.events.some(
     (ev) => ev.payload.kind !== 'rule_question' && ev.payload.isRuleAnswer !== true && formatEventForPrompt(ev),
   );
 
   const userContent = [
-    selectedLogs.length > 0 && (started || ctx.ruleQuestion) ? `## 直近のログ\n${selectedLogs.join('\n')}` : '## 導入\nセッションを開始する最初の描写を書いてください。',
+    selectedLogs.length > 0 && started ? `## 直近のログ\n${selectedLogs.join('\n')}` : '## 導入\nセッションを開始する最初の描写を書いてください。',
     ...directives,
     '上記の流れに続けて、次のDLの発言を6.2節のJSONオブジェクトだけで出力してください。',
   ].join('\n\n');

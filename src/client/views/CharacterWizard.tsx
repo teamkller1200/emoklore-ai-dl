@@ -20,6 +20,7 @@ import type {
   SkillGroup,
 } from '../../rules/client.ts';
 import { api, type CharacterProfile, type SavedCharacter } from '../api.ts';
+import { RuleGuide } from './RuleGuide.tsx';
 
 interface CharacterWizardProps {
   initial?: SavedCharacter | null;
@@ -273,6 +274,11 @@ export function CharacterWizard({ initial, quickStart = false, onSaved, onCancel
         </nav>
 
         {error && <div className="error-box">{error}</div>}
+
+        <details className="rule-guide-details">
+          <summary>ルール説明を見る</summary>
+          <RuleGuide />
+        </details>
 
         <div className="wizard-grid">
           <section className="wizard-main" aria-label={stepHeading}>

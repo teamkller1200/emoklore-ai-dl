@@ -252,13 +252,20 @@ function searchParagraphs(body: string, query: string): string {
 const RULE_NUMERIC_ENTRIES: Array<{ topic: string; text: string }> = [
   { topic: '能力値 HP MP 運勢', text: '7能力値各1〜6・合計25。運勢は1D6。HP最大=身体+10、MP最大=精神+知力。' },
   { topic: '技能判定 成功数 ファンブル シングル ダブル トリプル ミラクル カタストロフ', text: 'ダイス数=技能Lv+ボーナス。D10で判定値以下の個数+出目1の個数-出目10の個数。マイナス=ファンブル、0=失敗、1=成功、2=ダブル、3=トリプル、4〜9=ミラクル、10+=カタストロフ。ダイス数0以下はファンブル。' },
-  { topic: '技能 取得 コスト EX ベース 共鳴', text: '技能点30。通常: Lv1=1、Lv2=5、Lv3=15。EX(★): 2、10、30。ベース(＊): Lv1固定0点。∞共鳴: Lv1固定0点、Lv2=5、Lv3=15。' },
-  { topic: '共鳴判定 感情マッチング ハウリング 逸脱', text: '判定値=強度(1〜10)。ダイス数=完全一致:∞共鳴Lv×2、ルーツ属性一致:Lv+1、不一致:Lv。成功数1以上で上昇値分増加。成功数3以上でハウリング(1D6)。Lv10以上で逸脱。' },
+  { topic: '技能 取得 コスト EX ベース 共鳴', text: '技能点は作成時の30だけで、作成後に技能や能力値は成長しない。通常: Lv1=1、Lv2=5、Lv3=15。EX(★): 2、10、30。ベース(＊): Lv1固定0点。∞共鳴: Lv1固定0点、Lv2=5、Lv3=15。' },
+  { topic: '共鳴判定 感情マッチング ハウリング 逸脱', text: '判定値=強度(1〜10)。ダイス数=完全一致:∞共鳴Lv×2、ルーツ属性一致:Lv+1、不一致:Lv。成功数1以上で∞共鳴Lvが上昇値だけ上がり、成功数3以上でハウリング(1D6)も起きる。成功は怪異に引き寄せられることなので、PCには成功しないほうが安全。Lv10以上で逸脱。' },
   { topic: '憑依判定 明け渡し', text: '共鳴判定と同じダイス式だが成否不問で∞共鳴+1、ハウリングなし。成功数が精神以上なら〈＊自我〉判定、失敗で憑依。成功時に明け渡し可。' },
   { topic: '気絶 心肺停止 失神 根性 蘇生 手当て 医術 休息 ダメージ', text: '現在HP半分以上の損失で〈＊生存〉(耐久/根性可)→失敗で気絶(1D10×10分)。HP0以下は根性ありで判定可(成功HP1、成否不問で根性-1)、なしで心肺停止→各R末〈＊生存〉失敗で死亡。MP0以下で〈＊自我〉失敗なら失神(1D10×10分)。休息: HP 1D3(+医術成功数D3)、MP ceil(maxMP/2)。手当て/医術: 成功数D3。' },
   { topic: 'ラウンド イニシアチブ 回避 防御 待機 リアクション', text: 'イニシアチブ降順、同値は1D10昇順。待機はラウンド末尾で昇順。回避は対抗判定(1R1回、危機察知はLv回)。防御は成功数だけ軽減。リアクション専念は手番放棄で回避+1・軽減×2。' },
   { topic: '残響 ハーモニー エコー ノイズゲート', text: 'ハーモニー(判定前): ∞共鳴Lv個ダイス追加。エコー(判定後): 振り直し。ノイズゲート(随時): ∞共鳴-1D3(9以下で逸脱解除)。' },
 ];
+
+const formatSkill = (sk: SkillDef): string =>
+  `技能〈${sk.name}〉(${sk.group}/${sk.kind}): 能力値=${sk.abilities.join('or')} 式=${sk.formula}${sk.baseSkill ? ` 代替=${sk.baseSkill}` : ''}`;
+
+export function allRuleData(customSkills: readonly SkillDef[]): string {
+  return [...RULE_NUMERIC_ENTRIES.map((e) => `${e.topic}: ${e.text}`), ...[...DEFAULT_SKILLS, ...customSkills].map(formatSkill)].join('\n');
+}
 
 export function searchRuleData(query: string, customSkills: readonly SkillDef[]): string {
   const qTerms = [...new Set(query.split(/[\s　、,〈〉＊*★]+/).map((t) => t.trim()).filter(Boolean))];
@@ -272,9 +279,7 @@ export function searchRuleData(query: string, customSkills: readonly SkillDef[])
   const skills = [...DEFAULT_SKILLS, ...customSkills];
   for (const sk of skills) {
     if (qTerms.some((t) => sk.name.includes(t) || sk.group.includes(t))) {
-      hits.push(
-        `技能〈${sk.name}〉(${sk.group}/${sk.kind}): 能力値=${sk.abilities.join('or')} 式=${sk.formula}${sk.baseSkill ? ` 代替=${sk.baseSkill}` : ''}`,
-      );
+      hits.push(formatSkill(sk));
     }
   }
   for (const em of EMOTIONS) {

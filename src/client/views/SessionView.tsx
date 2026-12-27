@@ -6,7 +6,7 @@ import {
   calcSkillThreshold,
   findEmotion,
 } from '../../rules/client.ts';
-import type { Condition } from '../../rules/client.ts';
+import type { CheckResult, Condition } from '../../rules/client.ts';
 import {
   api,
   connectRoomSocket,
@@ -20,6 +20,7 @@ import {
   type SpeechClip,
 } from '../api.ts';
 import { createSpeechPlayer } from '../speech.ts';
+import { RuleGuide, diceFaceClass } from './RuleGuide.tsx';
 import { VoiceSettings } from './VoiceSettings.tsx';
 
 const TTS_XML_TAG_RE =
@@ -47,6 +48,7 @@ function rewindLabel({ type, payload: p }: SessionEvent): string | null {
   if (type === 'dl_secret') return `秘密（${String(p.targetPlayerName ?? '')}へ）: ${String(p.text ?? '')}`;
   if (type === 'stat_adjusted') return `数値の修正: ${who}`;
   if (type === 'scene_changed') return `場面の変更: ${String(p.sceneTitle ?? '')}`;
+  if (type === 'gauge_changed') return `進み具合: ${String(p.name)} ${String(p.after)}/${String(p.goal)}`;
   if (type === 'handout_revealed') return `情報公開: ${String(p.title ?? '')}`;
   if (type === 'round_started') return 'ラウンド進行の開始';
   if (type === 'round_ended') return 'ラウンド進行の終了';
@@ -128,13 +130,6 @@ function isFullCharacter(
   return Boolean(ch && 'abilities' in ch);
 }
 
-function diceFaceClass(val: number, threshold: number): string {
-  if (val === 1) return 'dice-face dice-crit';
-  if (val === 10) return 'dice-face dice-fumble';
-  if (val <= threshold) return 'dice-face dice-hit';
-  return 'dice-face dice-miss';
-}
-
 export function SessionView({ roomId, onExit }: SessionViewProps) {
   const [snapshot, setSnapshot] = useState<RoomSnapshot | null>(null);
   const [connected, setConnected] = useState(false);
@@ -187,7 +182,7 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
   const [msgText, setMsgText] = useState('');
   const [useHarmony, setUseHarmony] = useState(false);
   const [echoId, setEchoId] = useState('');
-  const [closedRollId, setClosedRollId] = useState<string | null>(null);
+  const [rollToastIds, setRollToastIds] = useState<string[]>([]);
 
   // 残響の記入（null の間は初期値としてルーム名を表示する）
   const [echoScenario, setEchoScenario] = useState<string | null>(null);
@@ -235,6 +230,7 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
   const logEndRef = useRef<HTMLDivElement>(null);
   // 送信が拒否されたときに文を残すため、ログに載るまで入力欄を消さない
   const sentRef = useRef<{ text: string; seq: number } | null>(null);
+  const lastSeqRef = useRef<number | null>(null);
 
   useEffect(() => {
     const token = getStoredToken();
@@ -246,6 +242,14 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
       onSnapshot: (snap) => {
         setSnapshot(snap);
         setError('');
+        // 画面を開く前に振られた判定は知らせない
+        const lastSeq = lastSeqRef.current;
+        const rolled = lastSeq === null ? [] : snap.events.filter((e) => e.type === 'check_rolled' && e.seq > lastSeq).map((e) => e.id);
+        lastSeqRef.current = Math.max(lastSeq ?? 0, ...snap.events.map((e) => e.seq));
+        if (rolled.length > 0) {
+          setRollToastIds((ids) => [...ids, ...rolled]);
+          window.setTimeout(() => setRollToastIds((ids) => ids.filter((id) => !rolled.includes(id))), 8000);
+        }
         // 作り直し・巻き戻し・書き換え・ストップのあったセリフは読まない
         const lastStop = snap.events.findLast((e) => e.type === 'stop_signal')?.seq ?? 0;
         player.keep((clip) => snap.events.some((e) => e.id === clip.eventId && e.seq > lastStop && !e.payload.edited));
@@ -275,6 +279,7 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
     return () => {
       conn.close();
       socketRef.current = null;
+      lastSeqRef.current = null;
       player.keep(() => false);
     };
   }, [roomId]);
@@ -287,7 +292,7 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
 
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [snapshot?.events.length]);
+  }, [snapshot?.events.length, snapshot?.aiStatus.busy]); // 生成中の表示が出るとログ欄が縮むため
 
   useEffect(() => {
     if (!snapshot) return;
@@ -359,9 +364,6 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
     snapshot.pendingChecks.find((c) => c.targetPlayerId === snapshot.viewer.playerId) ??
     snapshot.pendingChecks[0] ??
     null;
-  const lastRolledEvent = !activePending
-    ? [...snapshot.events].reverse().find((e) => e.type === 'check_rolled') ?? null
-    : null;
 
   const beforeStart = snapshot.session.state === 'prep' || snapshot.session.state === 'rules';
   const chatKind: ChatKind = beforeStart ? 'rule_question' : msgKind;
@@ -635,6 +637,14 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
       );
     }
 
+    if (ev.type === 'gauge_changed') {
+      return (
+        <div key={ev.id} className="handout-card">
+          {String(p.name)}: {String(p.before)} → {String(p.after)}（{p.reached ? '達成' : `目標 ${String(p.goal)}`}）
+        </div>
+      );
+    }
+
     if (ev.type === 'host_notice') {
       return (
         <div key={ev.id} className="host-notice-card">
@@ -692,20 +702,6 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
     return null;
   };
 
-  const rolledPreview = lastRolledEvent?.payload;
-  const rolledResult = rolledPreview?.result as
-    | {
-        numDice: number;
-        threshold: number;
-        dice: number[];
-        criticals: number;
-        hits: number;
-        fumbles: number;
-        successes: number;
-        outcomeLabel: string;
-      }
-    | undefined;
-
   return (
     <div className="session-shell">
       <header className="session-header">
@@ -757,7 +753,14 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
       </header>
 
       <div className="session-body">
-        <main className="session-main">
+        <main
+          className="session-main"
+          style={
+            snapshot.session.backgroundUrl
+              ? { backgroundImage: `linear-gradient(rgb(18 18 18 / 75%), rgb(18 18 18 / 75%)), url("${snapshot.session.backgroundUrl}")` }
+              : undefined
+          }
+        >
           <div className="speaker-strip">
             <div className={`speaker-pill ${activeSpeaker === 'narration' ? 'active' : ''}`}>
               <div className="speaker-circle font-display" style={{ fontWeight: 800 }}>
@@ -838,17 +841,18 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
 
           <section
             aria-label="メインログ"
-            className={`main-log ${snapshot.session.backgroundUrl ? 'has-background' : ''}`}
-            style={
-              snapshot.session.backgroundUrl
-                ? { backgroundImage: `linear-gradient(rgb(18 18 18 / 75%), rgb(18 18 18 / 75%)), url("${snapshot.session.backgroundUrl}")` }
-                : undefined
-            }
+            className="main-log"
           >
             {error && <div className="error-box">{error}</div>}
             {notice && <div className="stat-log-card" style={{ borderColor: 'var(--gold)', color: 'var(--gold)' }}>{notice}</div>}
             {snapshot.stopped && (
               <div className="stop-banner">現在ストップが出ています。展開や表現を和らげて再開してください。</div>
+            )}
+            {beforeStart && (
+              <details className="rule-guide-details">
+                <summary>ルール説明を見る</summary>
+                <RuleGuide />
+              </details>
             )}
             {snapshot.handouts.public && (
               <div className="stat-log-card" style={{ width: '100%' }}>
@@ -967,6 +971,42 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
             );
           })}
 
+          <div className="roll-toasts" role="status">
+            {snapshot.events.filter((e) => rollToastIds.includes(e.id)).map((e) => {
+              const p = e.payload;
+              const result = p.result as CheckResult;
+              return (
+                <div key={e.id} className="roll-toast">
+                  <div style={{ flex: '1 1 180px' }}>
+                    <div style={{ fontSize: 13, color: 'var(--sky)', fontWeight: 700 }}>
+                      {String(p.characterName ?? '')} ／{' '}
+                      {p.kind === 'resonance' || p.kind === 'possession'
+                        ? `${p.kind === 'resonance' ? '共鳴判定' : '憑依判定'}［${String(p.emotion ?? '')}］`
+                        : `〈${String(p.skillName ?? '')}〉`}{' '}
+                      {result.numDice}DM&lt;={result.threshold}
+                    </div>
+                    <div className="font-display" style={{ fontSize: 22, fontWeight: 800 }}>
+                      成功数{result.successes} {result.outcomeLabel}
+                    </div>
+                  </div>
+                  <div className="dice-row">
+                    {result.dice.map((v, i) => (
+                      <div key={i} className={diceFaceClass(v, result.threshold)}>{v}</div>
+                    ))}
+                  </div>
+                  <button
+                    className="btn"
+                    type="button"
+                    aria-label="判定結果を閉じる"
+                    onClick={() => setRollToastIds((ids) => ids.filter((id) => id !== e.id))}
+                  >
+                    ×
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
           {activePending ? (
             <section aria-label="判定パネル" className="check-panel">
               <div style={{ flex: '1 1 260px' }}>
@@ -1043,42 +1083,6 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                   </button>
                 )}
               </div>
-            </section>
-          ) : rolledPreview && rolledResult && lastRolledEvent?.id !== closedRollId ? (
-            <section aria-label="直前の判定結果" className="check-panel" style={{ borderColor: 'var(--sky)' }}>
-              <div style={{ flex: '1 1 260px' }}>
-                <div style={{ fontSize: 12, color: 'var(--sky)', fontWeight: 700 }}>
-                  直前の判定 ／ {String(rolledPreview.characterName ?? '')}
-                </div>
-                <div className="font-display" style={{ fontSize: 22, fontWeight: 800 }}>
-                  {rolledPreview.kind === 'resonance'
-                    ? `共鳴判定［${String(rolledPreview.emotion ?? '')}］`
-                    : `〈${String(rolledPreview.skillName ?? '')}〉`}{' '}
-                  {rolledResult.numDice}DM&lt;={rolledResult.threshold}
-                </div>
-              </div>
-              <div className="dice-row">
-                {rolledResult.dice.map((v, i) => (
-                  <div key={i} className={diceFaceClass(v, rolledResult.threshold)}>{v}</div>
-                ))}
-              </div>
-              <div>
-                <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
-                  成功{rolledResult.hits} ＋ クリティカル{rolledResult.criticals} − エラー{rolledResult.fumbles}
-                </div>
-                <div className="font-display" style={{ fontSize: 28, fontWeight: 800, color: '#ffffff' }}>
-                  成功数{rolledResult.successes} {rolledResult.outcomeLabel}
-                </div>
-              </div>
-              <button
-                className="btn"
-                type="button"
-                aria-label="直前の判定を閉じる"
-                style={{ alignSelf: 'flex-start' }}
-                onClick={() => setClosedRollId(lastRolledEvent?.id ?? null)}
-              >
-                ×
-              </button>
             </section>
           ) : null}
 

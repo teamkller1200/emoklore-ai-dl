@@ -6,7 +6,7 @@ import {
   matchEmotion,
   resolveSkillForCheck,
 } from '../../rules/index.ts';
-import type { Abilities, CharacterSkill, ResonanceEmotions, SkillDef } from '../../rules/index.ts';
+import type { Abilities, CharacterSkill, CheckResult, ResonanceEmotions, SkillDef } from '../../rules/index.ts';
 import { generateId } from '../auth.ts';
 import {
   appendEvent,
@@ -18,11 +18,12 @@ import {
   type SessionEventRecord,
 } from '../events.ts';
 import { requestChatCompletion, type ChatMessage, type ParsedToolCall } from './client.ts';
-import { runGate, runSceneCheck, type ValidatedGateDecision } from './gate.ts';
+import { advanceGauge, parseGauge, runGate, runProgressCheck, runSceneCheck, withoutRandomness, type ValidatedGateDecision } from './gate.ts';
 import { listMemories, shouldSummarizeMemory, summarizeMemory } from './memory.ts';
 import {
   detectSecretLeak,
   filterPcSegments,
+  parseJsonRelaxed,
   parseNarrationOutput,
   stripTtsTags,
   takeResonanceMark,
@@ -34,14 +35,19 @@ import {
 } from './presets.ts';
 import {
   buildNarrationMessages,
+  buildRuleAnswerMessages,
+  buildRulePickMessages,
+  currentGauges,
   visibleLogs,
+  type Gauge,
   type PromptContext,
   type PromptMember,
   type PromptMystery,
   type PromptNpc,
 } from './prompt.ts';
+import { loadRulebook, type RulebookSection } from '../rulebook.ts';
 import { scenesOfRow } from '../scenario-catalog.ts';
-import { executeNarrationTool, NARRATION_TOOL_DEFS, searchRuleData } from './tools.ts';
+import { allRuleData, executeNarrationTool, NARRATION_TOOL_DEFS } from './tools.ts';
 
 export type AiStatusState =
   | { busy: false }
@@ -110,10 +116,17 @@ export function dedupeDecisions(decisions: readonly ValidatedGateDecision[]): Va
   });
 }
 
+// LLMが {"refs":[番号]} で答えた節を取り出す
+function pickedSections(content: string, sections: readonly RulebookSection[]): RulebookSection[] {
+  const refs = (parseJsonRelaxed(content) as { refs?: unknown } | null)?.refs;
+  return Array.isArray(refs) ? [...new Set(refs.map(Number))].flatMap((n) => sections[n - 1] ?? []) : [];
+}
+
 export class AiDlEngine {
   private readonly db: DatabaseSync;
   private readonly onUpdate: (sessionId: string) => void;
   private readonly onNarration: (event: SessionEventRecord) => void;
+  private readonly rulebookPath: string;
   private readonly statuses = new Map<string, AiStatusState>();
   private disposed = false;
 
@@ -121,10 +134,12 @@ export class AiDlEngine {
     db: DatabaseSync,
     onUpdate: (sessionId: string) => void,
     onNarration: (event: SessionEventRecord) => void,
+    rulebookPath: string,
   ) {
     this.db = db;
     this.onUpdate = onUpdate;
     this.onNarration = onNarration;
+    this.rulebookPath = rulebookPath;
   }
 
   dispose(): void {
@@ -256,12 +271,6 @@ export class AiDlEngine {
       softenStop: opts.softenStop,
       regenerateReminder: opts.regenerateReminder,
       secretReplyTo: opts.secretReplyTo,
-      ruleQuestion: opts.ruleQuestion
-        ? {
-            ...opts.ruleQuestion,
-            ruleContext: searchRuleData(opts.ruleQuestion.text, customSkills),
-          }
-        : undefined,
     };
 
     const dlSecretTexts = events
@@ -465,6 +474,65 @@ export class AiDlEngine {
     return false;
   }
 
+  // 怪異の共鳴レベルなど、シナリオが先へ進む条件にしている数値を、判定のたびに進める
+  private async advanceProgress(
+    sessionId: string,
+    opts: RunTurnOptions,
+    preset: ReturnType<typeof resolvePresetForPurpose>,
+  ): Promise<void> {
+    const { promptCtx } = this.loadContext(sessionId, opts, preset.contextLength);
+    const { events } = promptCtx;
+    // 前の描写か前回の加算より後に振った判定だけを数える。取り消しだけで終わったときは数えない
+    const from = events.findLastIndex((e) => e.type === 'gauge_changed' || (e.type === 'dl_narration' && e.payload.isRuleAnswer !== true));
+    const successes = events.slice(from + 1).flatMap((e) =>
+      e.type === 'check_rolled' && (e.payload.kind === 'skill' || e.payload.kind === 'opposed') ? [(e.payload.result as CheckResult).successes] : [],
+    );
+    if (successes.length === 0 || !promptCtx.scenarioBody.trim()) return;
+    // shortcut: 数え始めた場面にいる間は、関係のない判定も数える。困る場面が出たら、判定ごとに数えるかを確かめる
+    const last = events.findLastIndex((e) => e.type === 'gauge_changed');
+    const lastGauge = events[last]?.payload as Gauge | undefined;
+    let gauge = lastGauge && !lastGauge.reached && !events.slice(last).some((e) => e.type === 'scene_changed') ? lastGauge : null;
+    if (!gauge) {
+      this.setStatus(sessionId, { busy: true, stage: 'gate', message: 'AI-DLが場面の進み具合を確認しています…' });
+      gauge = parseGauge(await runProgressCheck(preset, promptCtx), currentGauges(events));
+      if (this.disposed) return;
+    }
+    if (gauge) appendEvent(this.db, sessionId, 'gauge_changed', { ...advanceGauge(gauge, successes) });
+  }
+
+  private async answerRuleQuestion(
+    sessionId: string,
+    opts: RunTurnOptions,
+    question: NonNullable<RunTurnOptions['ruleQuestion']>,
+    preset: ReturnType<typeof resolvePresetForPurpose>,
+  ): Promise<void> {
+    const { promptCtx, customSkills } = this.loadContext(sessionId, opts, preset.contextLength);
+    const rulebook = loadRulebook(this.rulebookPath);
+    const sections = rulebook.length === 0 ? [] : pickedSections(
+      (await requestChatCompletion(withoutRandomness(preset), {
+        messages: buildRulePickMessages(promptCtx, question.text, rulebook.map((s) => s.title)),
+        maxTokens: 80,
+        timeoutMs: 60_000,
+      })).content,
+      rulebook,
+    ).slice(0, 6);
+    if (this.disposed) return;
+    const { content } = await requestChatCompletion(withoutRandomness(preset), {
+      messages: buildRuleAnswerMessages(promptCtx, question, allRuleData(customSkills), sections),
+      maxTokens: 800,
+      timeoutMs: 60_000,
+    });
+    if (this.disposed) return;
+    const answer = parseNarrationOutput(content).segments.map((s) => s.text).join('\n');
+    const titles = [...new Set(pickedSections(content, sections).map((s) => s.title))];
+    const text = [answer || '回答を生成できませんでした。もう一度送信してください。', ...titles.map((t) => `参照: ${t}`)].join('\n');
+    appendEvent(this.db, sessionId, 'dl_narration', {
+      aiTurnId: generateId(),
+      segments: [{ speaker: 'narration', text }],
+      isRuleAnswer: true,
+    });
+  }
+
   async runTurn(sessionId: string, opts: RunTurnOptions = {}): Promise<void> {
     if (this.disposed || this.statuses.get(sessionId)?.busy) return;
 
@@ -479,6 +547,12 @@ export class AiDlEngine {
     const summaryPreset = resolvePresetForPurpose(this.db, aiConfig, 'summary');
 
     try {
+      if (opts.ruleQuestion) {
+        this.setStatus(sessionId, { busy: true, stage: 'narration', message: 'AI-DLがルールを調べています…' });
+        await this.answerRuleQuestion(sessionId, opts, opts.ruleQuestion, dlPreset);
+        return;
+      }
+
       // 1. gate（判定の要否確認）
       if (!opts.skipGate) {
         this.setStatus(sessionId, { busy: true, stage: 'gate', message: 'AI-DLが判定の要否を確認しています…' });
@@ -524,6 +598,8 @@ export class AiDlEngine {
       }
 
       if (opts.afterChecks) {
+        await this.advanceProgress(sessionId, opts, gatePreset);
+        if (this.disposed) return;
         const { promptCtx } = this.loadContext(sessionId, opts, gatePreset.contextLength);
         if (promptCtx.scenes.length > 0) {
           this.setStatus(sessionId, { busy: true, stage: 'gate', message: 'AI-DLがPCのいる場面を確認しています…' });
@@ -652,10 +728,9 @@ export class AiDlEngine {
         }
       }
 
-      const specialReply = Boolean(opts.secretReplyTo || opts.ruleQuestion);
       let requests: ValidatedGateDecision[] = [];
       let markNotice = '';
-      if (!specialReply) {
+      if (!opts.secretReplyTo) {
         const { mark, before, rest } = takeResonanceMark(filtered.kept);
         // 共鳴判定を振った直後の描写なら、済んだ判定の行を書き写しただけなので依頼しない
         const events = getActiveEvents(this.db, sessionId);
@@ -676,7 +751,7 @@ export class AiDlEngine {
           ? filtered.kept
           : [{
               speaker: 'narration',
-              text: specialReply ? '回答を生成できませんでした。もう一度送信してください。' : 'あたりは静まり返っている。各自の次の行動をどうぞ。',
+              text: opts.secretReplyTo ? '回答を生成できませんでした。もう一度送信してください。' : 'あたりは静まり返っている。各自の次の行動をどうぞ。',
             }];
 
       // 秘密メッセージへの返信は、送信元PL（とホスト）だけが見える dl_secret として記録する
@@ -708,24 +783,22 @@ export class AiDlEngine {
         appendEvent(this.db, sessionId, 'host_notice', { aiTurnId, message: markNotice }, loaded.session.host_player_id);
       }
 
-      // 3. 秘密漏れ検出（spec.md 6.5節）。ルール質問の回答はルール数値データだけに基づくため対象外
-      if (!opts.ruleQuestion) {
-        const matchedTerms = findLeak(finalSegments);
-        if (matchedTerms.length > 0) {
-          appendEvent(
-            this.db,
-            sessionId,
-            'dl_narration_pending',
-            {
-              aiTurnId,
-              segments: finalSegments,
-              matchedTerms,
-              reason: `秘匿情報に含まれる語句（${matchedTerms.join('、')}）が全体向け描写に含まれました。`,
-            },
-            loaded.session.host_player_id,
-          );
-          return;
-        }
+      // 3. 秘密漏れ検出（spec.md 6.5節）
+      const matchedTerms = findLeak(finalSegments);
+      if (matchedTerms.length > 0) {
+        appendEvent(
+          this.db,
+          sessionId,
+          'dl_narration_pending',
+          {
+            aiTurnId,
+            segments: finalSegments,
+            matchedTerms,
+            reason: `秘匿情報に含まれる語句（${matchedTerms.join('、')}）が全体向け描写に含まれました。`,
+          },
+          loaded.session.host_player_id,
+        );
+        return;
       }
 
       // 4. 公開イベント追記
@@ -733,7 +806,6 @@ export class AiDlEngine {
         appendEvent(this.db, sessionId, 'dl_narration', {
           aiTurnId,
           segments: finalSegments,
-          ...(opts.ruleQuestion ? { isRuleAnswer: true } : {}),
         }),
       );
 
@@ -768,7 +840,7 @@ export class AiDlEngine {
     const active = getActiveEvents(this.db, sessionId);
     const target = [...active]
       .reverse()
-      .find((ev) => ev.type === 'dl_narration' || ev.type === 'dl_narration_pending');
+      .find((ev) => (ev.type === 'dl_narration' && ev.payload.isRuleAnswer !== true) || ev.type === 'dl_narration_pending');
     if (target) {
       const aiTurnId = typeof target.payload.aiTurnId === 'string' ? target.payload.aiTurnId : null;
       if (aiTurnId) {

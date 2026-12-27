@@ -264,10 +264,14 @@ textarea:focus-visible {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  /* 場面の背景画像。ログ欄に付けると、判定結果などで欄が縮んだ部分が黒くなる */
+  background-position: center;
+  background-size: cover;
 }
 
 .speaker-strip {
   flex: none;
+  background: var(--bg);
   display: flex;
   gap: 14px;
   padding: 14px 24px;
@@ -322,12 +326,6 @@ textarea:focus-visible {
   width: 100%;
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
-}
-
-/* 要素自体に固定されるので、ログをスクロールしても背景は動かない */
-.main-log.has-background {
-  background-position: center;
-  background-size: cover;
 }
 
 .main-log::-webkit-scrollbar {
@@ -552,6 +550,29 @@ textarea:focus-visible {
   align-items: center;
 }
 
+.roll-toasts {
+  flex: none;
+}
+
+.roll-toast {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin: 0 24px 10px;
+  padding: 12px 16px;
+  border: 1px solid var(--sky);
+  border-radius: 12px;
+  background: var(--surface-card);
+}
+
+.roll-toast .dice-face {
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  font-size: 17px;
+}
+
 .dice-row {
   display: flex;
   flex-wrap: wrap;
@@ -655,6 +676,7 @@ textarea:focus-visible {
     overflow: visible;
   }
   .main-log {
+    flex: none;
     overflow-y: visible;
   }
   .session-aside {
@@ -897,6 +919,28 @@ textarea:focus-visible {
   color: var(--gold);
   border-color: var(--gold);
   font-weight: 700;
+}
+
+.rule-guide h2,
+.rule-guide p,
+.rule-guide ol,
+.rule-guide ul {
+  margin: 0;
+}
+
+.rule-guide li + li {
+  margin-top: 6px;
+}
+
+.rule-guide-details {
+  flex: none;
+}
+
+.rule-guide-details > summary {
+  min-height: 44px;
+  align-content: center;
+  color: var(--gold);
+  cursor: pointer;
 }
 
 .lv-btn {

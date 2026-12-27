@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openDatabase } from '../db.ts';
-import { appendEvent, rebuildSessionState } from '../events.ts';
+import { appendEvent, getActiveEvents, rebuildSessionState } from '../events.ts';
 import { decryptSecret, encryptSecret, maskLast4 } from './crypto.ts';
 import { dedupeDecisions } from './engine.ts';
-import { parseMoves, validateGateDecision, type GateValidationContext } from './gate.ts';
+import { advanceGauge, parseGauge, parseMoves, validateGateDecision, type GateValidationContext } from './gate.ts';
 import {
   detectSecretLeak,
   filterPcSegments,
@@ -12,7 +12,7 @@ import {
   stripTtsTags,
   takeResonanceMark,
 } from './parser.ts';
-import { formatRoundDirective, type PromptMember } from './prompt.ts';
+import { formatGaugeDirective, formatRoundDirective, type PromptMember } from './prompt.ts';
 import { executeNarrationTool, searchRuleData } from './tools.ts';
 
 function createSeededSession() {
@@ -148,6 +148,35 @@ test('parseMoves は存在するPCと場面一覧にある名前だけを返す'
   assert.deepEqual(parse({ scenes: { '佐倉 遥': ' 書斎 ', 黒田: 'ガレージ'.normalize('NFD') } }), { c1: '書斎', c2: 'ガレージ' });
   assert.deepEqual(parse({ scenes: { '佐倉 遥': '屋上', 管理人: '書斎', '黒田 誠': 3 } }), {});
   for (const raw of [null, {}, { scenes: '書斎' }, { scenes: null }]) assert.deepEqual(parse(raw), {});
+});
+
+test('判定を重ねる数値は、判定のたびに進み、目標に届いたあとの最初の描写にだけ指示を出す', () => {
+  const answer = (over: object = {}) => ({ gauge: { name: '影の共鳴レベル', start: 1, goal: 10, base: '1D3', plus_successes: true, needs_success: false, ...over } });
+  const rng = () => 2;
+  const start = parseGauge(answer(), [])!;
+  const failed = advanceGauge(start, [0], rng);
+  assert.deepEqual([failed.before, failed.after, failed.reached], [1, 3, false]); // 失敗しても怪異の分は進む
+  assert.equal(advanceGauge(start, [-1], rng).after, 2);
+  assert.equal(advanceGauge(parseGauge(answer({ base: '0' }), [])!, [-1], rng).after, 1); // 減らない
+  assert.equal(advanceGauge(parseGauge(answer({ needs_success: true }), [])!, [0], rng).after, 1);
+  // 続きの答えは、名前や開始値が違っても、いまの値から数える
+  assert.equal(parseGauge(answer({ name: '怪異の共鳴レベル' }), [failed])!.after, 3);
+  const reached = advanceGauge(failed, [2, 4], rng);
+  assert.deepEqual([reached.after, reached.reached], [10, true]);
+  assert.equal(parseGauge(answer(), [reached]), null); // 達成後に数え直さない
+  for (const bad of [null, { gauge: null }, answer({ base: '9D9*9' }), answer({ goal: 0 }), answer({ name: '' }), answer({ base: '0', plus_successes: false })]) {
+    assert.equal(parseGauge(bad, []), null);
+  }
+
+  const { db } = createSeededSession();
+  const directive = () => formatGaugeDirective(getActiveEvents(db, 's1'));
+  assert.equal(directive(), '');
+  appendEvent(db, 's1', 'gauge_changed', { ...failed });
+  assert.match(directive(), /3\/10/);
+  appendEvent(db, 's1', 'gauge_changed', { ...reached });
+  assert.match(directive(), /10に届き/);
+  appendEvent(db, 's1', 'dl_narration', { segments: [] });
+  assert.equal(directive(), '');
 });
 
 test('scene_changed は指定したPCだけを動かし、指定がなければ全員を動かす', () => {

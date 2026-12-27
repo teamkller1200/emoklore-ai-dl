@@ -1,9 +1,9 @@
-import { findEmotion, getSkillCatalog } from '../../rules/index.ts';
-import type { SkillDef } from '../../rules/index.ts';
+import { findEmotion, getSkillCatalog, rollFormula } from '../../rules/index.ts';
+import type { Rng, SkillDef } from '../../rules/index.ts';
 import { requestChatCompletion, type ChatMessage } from './client.ts';
 import { parseJsonRelaxed } from './parser.ts';
 import type { LlmRuntimeConfig } from './presets.ts';
-import { buildGateMessages, buildSceneMessages, type PromptContext } from './prompt.ts';
+import { buildGateMessages, buildProgressMessages, buildSceneMessages, type Gauge, type PromptContext } from './prompt.ts';
 
 export interface GatePcInfo {
   playerId: string;
@@ -256,7 +256,7 @@ function pcsOf(ctx: PromptContext): GatePcInfo[] {
 }
 
 // 0.7では同じ発言でも答えが揺れ、必要な判定を見落とすことがある。空欄なら送らない（spec.md 2.1.1節）
-const withoutRandomness = (config: LlmRuntimeConfig): LlmRuntimeConfig =>
+export const withoutRandomness = (config: LlmRuntimeConfig): LlmRuntimeConfig =>
   config.sampling.temperature === undefined ? config : { ...config, sampling: { ...config.sampling, temperature: 0 } };
 
 export async function runSceneCheck(config: LlmRuntimeConfig, promptCtx: PromptContext): Promise<Map<string, string>> {
@@ -270,6 +270,46 @@ export async function runSceneCheck(config: LlmRuntimeConfig, promptCtx: PromptC
   } catch {
     // 場面が変わらないだけなので描写へ進む。接続の失敗は続く描写のリクエストで通知される
     return new Map();
+  }
+}
+
+// 進行係の答えから、数え方を読む。形が合わない答えは無視する
+export function parseGauge(raw: unknown, gauges: readonly Gauge[]): Gauge | null {
+  const g = (raw as { gauge?: Record<string, unknown> | null } | null)?.gauge;
+  const name = typeof g?.name === 'string' ? g.name.trim().slice(0, 40) : '';
+  const base = String(g?.base ?? '').replace(/\s/g, '');
+  const goal = Number(g?.goal);
+  if (!name || !/^\d{1,2}([dD]\d{1,2}([+-]\d{1,2})?)?$/.test(base) || !Number.isInteger(goal) || goal < 1 || goal > 999) return null;
+  const plusSuccesses = g?.plus_successes === true;
+  if (base === '0' && !plusSuccesses) return null; // 何回振っても進まない
+  // 続きなのに、名前だけ少し変えて答えることがある
+  const active = gauges.filter((x) => !x.reached);
+  const same = gauges.find((x) => x.name === name) ?? (active.length === 1 && active[0]!.goal === goal ? active[0] : undefined);
+  if (same) return same.reached ? null : same;
+  const start = Math.trunc(Number(g?.start ?? 0));
+  const after = start >= 0 && start < goal ? start : 0;
+  return { name, before: after, after, goal, reached: false, base, plusSuccesses, needsSuccess: g?.needs_success === true };
+}
+
+export function advanceGauge(gauge: Gauge, successes: readonly number[], rng?: Rng): Gauge & { rolls: number[] } {
+  const succeeded = successes.some((n) => n > 0);
+  const { rolls, total } = gauge.needsSuccess && !succeeded ? { rolls: [], total: 0 } : rollFormula(gauge.base, rng);
+  const bonus = gauge.plusSuccesses ? successes.reduce((sum, n) => sum + n, 0) : 0;
+  const after = Math.min(gauge.goal, gauge.after + Math.max(0, total + bonus));
+  return { ...gauge, before: gauge.after, after, reached: after >= gauge.goal, rolls };
+}
+
+export async function runProgressCheck(config: LlmRuntimeConfig, promptCtx: PromptContext): Promise<unknown> {
+  try {
+    const res = await requestChatCompletion(withoutRandomness(config), {
+      messages: buildProgressMessages(promptCtx),
+      maxTokens: 150,
+      timeoutMs: 30_000,
+    });
+    return parseJsonRelaxed(res.content);
+  } catch {
+    // 数値が進まないだけなので描写へ進む。接続の失敗は続く描写のリクエストで通知される
+    return null;
   }
 }
 

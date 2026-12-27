@@ -176,6 +176,7 @@ export interface AppServerOptions {
   uploadsDir: string;
   staticDir?: string;
   scenarioCatalogDir?: string;
+  rulebookPath?: string; // 省くと、DBと同じフォルダーの rulebook.json
   ttsUrl?: string; // 省くと、設定画面で接続先を入れるまで読み上げない
 }
 
@@ -492,7 +493,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
       broadcastSnapshot(sessionId);
     },
   );
-  aiEngine = new AiDlEngine(db, (sid) => broadcastSnapshot(sid), (event) => speech.enqueue(event));
+  aiEngine = new AiDlEngine(db, (sid) => broadcastSnapshot(sid), (event) => speech.enqueue(event), options.rulebookPath ?? join(dirname(options.dbPath), 'rulebook.json'));
 
   // 秘密メッセージとルール質問はすぐに、行動宣言は全員そろってからAI-DLへ渡す
   const maybeStartAiOnChat = (

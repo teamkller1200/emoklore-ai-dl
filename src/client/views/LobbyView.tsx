@@ -11,6 +11,7 @@ import {
   type ScenarioCatalogItem,
 } from '../api.ts';
 import { LlmSettingsView } from './LlmSettingsView.tsx';
+import { RuleGuide } from './RuleGuide.tsx';
 import { ScenarioManager } from './ScenarioManager.tsx';
 
 interface LobbyViewProps {
@@ -33,7 +34,7 @@ function emotionCategory(name: string): string {
 }
 
 export function LobbyView(props: LobbyViewProps) {
-  const [tab, setTab] = useState<'rooms' | 'characters' | 'scenarios' | 'llm'>('rooms');
+  const [tab, setTab] = useState<'rooms' | 'characters' | 'rules' | 'scenarios' | 'llm'>('rooms');
   const [displayName, setDisplayName] = useState('');
   const [handoverCode, setHandoverCode] = useState('');
   const [error, setError] = useState('');
@@ -287,6 +288,13 @@ export function LobbyView(props: LobbyViewProps) {
               共鳴者一覧（{props.characters.length}）
             </button>
             <button
+              className={`group-tab ${tab === 'rules' ? 'active' : ''}`}
+              type="button"
+              onClick={() => setTab('rules')}
+            >
+              ルール説明
+            </button>
+            <button
               className={`group-tab ${tab === 'scenarios' ? 'active' : ''}`}
               type="button"
               onClick={() => setTab('scenarios')}
@@ -457,6 +465,8 @@ export function LobbyView(props: LobbyViewProps) {
               <button className="btn btn-gold" type="submit">ルームを作成</button>
             </form>
           </div>
+        ) : tab === 'rules' ? (
+          <RuleGuide />
         ) : tab === 'scenarios' ? (
           <ScenarioManager scenarios={props.scenarios} />
         ) : tab === 'llm' ? (

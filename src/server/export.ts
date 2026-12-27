@@ -79,6 +79,9 @@ function formatEventEntries(ev: SessionEventRecord): FormattedEntry[] {
   if (ev.type === 'handout_revealed') {
     return [{ text: `[情報公開] ${String(p.title ?? p.id ?? '')}: ${String(p.text ?? '')}` }];
   }
+  if (ev.type === 'gauge_changed') {
+    return [{ text: `進み具合 ${String(p.name)}: ${String(p.before)} -> ${String(p.after)} / ${String(p.goal)}（${String(p.base)}${p.plusSuccesses ? '+成功数' : ''} [${(p.rolls as number[]).join(', ')}]）` }];
+  }
   if (ev.type === 'stat_adjusted') {
     return [{
       text: `数値修正 ${String(p.characterName ?? '')}（${String(p.actorName ?? '')}）: ${JSON.stringify(p.changes ?? {})} / ${String(p.reason ?? '')}`,
