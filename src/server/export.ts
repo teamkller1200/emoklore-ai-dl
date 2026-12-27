@@ -100,7 +100,8 @@ function formatEventEntries(ev: SessionEventRecord): FormattedEntry[] {
     return [{ text: `[配慮] ${String(p.message ?? 'ストップが押されました')}` }];
   }
   if (ev.type === 'scene_changed') {
-    return [{ text: `--- 場面: ${String(p.sceneTitle ?? '')} ---` }];
+    const who = Array.isArray(p.characterNames) ? `（${p.characterNames.join('、')}）` : '';
+    return [{ text: `--- 場面: ${String(p.sceneTitle ?? '')}${who} ---` }];
   }
   return [];
 }

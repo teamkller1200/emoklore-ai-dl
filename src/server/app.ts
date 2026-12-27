@@ -33,6 +33,7 @@ import type {
 } from '../rules/index.ts';
 import { startRound } from './ai/tools.ts';
 import { testLlmConnection } from './ai/client.ts';
+import { normalizeSegments } from './ai/parser.ts';
 import { AiDlEngine } from './ai/engine.ts';
 import { deleteMemory, listMemories, summarizeMemory, upsertMemory, type MemoryKind } from './ai/memory.ts';
 import {
@@ -55,7 +56,7 @@ import {
   verifyPassphrase,
 } from './auth.ts';
 import { MAX_AVATAR_BYTES, saveAvatarImage } from './avatars.ts';
-import { openDatabase } from './db.ts';
+import { getSetting, openDatabase, setSetting } from './db.ts';
 import {
   appendEvent,
   applyNarrationEdits,
@@ -74,7 +75,8 @@ import {
   type NarrationSegment,
 } from './events.ts';
 import { exportSessionLog } from './export.ts';
-import { importScenarioImages, loadScenarioCatalog, toScenarioCatalogItem, type ScenarioCatalogScene } from './scenario-catalog.ts';
+import { importScenarioImages, loadScenarioCatalog, scenesOfRow, toScenarioCatalogItem } from './scenario-catalog.ts';
+import { SAMPLE_TEXT, SpeechQueue, isWav, listVoices, makeSample, saveVoice, speakWith } from './tts.ts';
 
 interface PlayerRow {
   id: string;
@@ -153,7 +155,9 @@ interface ScenarioNpc {
   name: string;
   initial: string;
   note?: string;
+  voice?: string;
   avatarUrl?: string;
+  expressions?: Record<string, string>;
 }
 
 interface SessionHandouts {
@@ -172,6 +176,7 @@ export interface AppServerOptions {
   uploadsDir: string;
   staticDir?: string;
   scenarioCatalogDir?: string;
+  ttsUrl?: string; // 省くと、設定画面で接続先を入れるまで読み上げない
 }
 
 export interface AppServerHandle {
@@ -225,8 +230,8 @@ async function readBuffer(req: IncomingMessage, maxBytes: number): Promise<Buffe
   return Buffer.concat(chunks);
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-  const buf = await readBuffer(req, 2 * 1024 * 1024);
+async function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<Record<string, unknown>> {
+  const buf = await readBuffer(req, maxBytes);
   if (buf.length === 0) return {};
   try {
     const parsed = JSON.parse(buf.toString('utf8')) as unknown;
@@ -298,6 +303,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
   const wss = new WebSocketServer({ noServer: true });
   const wsClients = new Map<WebSocket, SocketClientMeta>();
   let aiEngine: AiDlEngine;
+  const getTtsUrl = (): string => getSetting(db, 'tts_url') ?? options.ttsUrl ?? '';
 
   const findPlayerByToken = (token: string | null | undefined): PlayerRow | undefined => {
     if (!token) return undefined;
@@ -340,6 +346,8 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
     if (!session) throw new Error('セッションが見つからない');
 
     const rebuilt = rebuildSessionState(db, sessionId);
+    const viewerCharacterId = getMember(sessionId, viewerPlayerId)?.character_id;
+    const sceneTitle = (viewerCharacterId && rebuilt.charScenes[viewerCharacterId]) || rebuilt.sceneTitle;
     const allEvents = applyNarrationEdits(getActiveEvents(db, sessionId));
     const visibleEvents = filterEventsForViewer(allEvents, viewerPlayerId, viewerRole);
 
@@ -383,6 +391,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
         displayName: m.display_name ?? '',
         role: m.role,
         characterId: m.character_id,
+        sceneTitle: m.character_id ? rebuilt.charScenes[m.character_id] ?? null : null,
         declared: rebuilt.declarations.includes(m.player_id),
         ngTopics: canSeeFull ? m.ng_topics : undefined,
         character: charRow
@@ -414,12 +423,13 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
       session: {
         id: session.id,
         title: session.title,
-        sceneTitle: rebuilt.sceneTitle,
-        backgroundUrl: backgrounds[rebuilt.sceneTitle.normalize('NFC')] ?? null,
+        sceneTitle,
+        backgroundUrl: backgrounds[sceneTitle.normalize('NFC')] ?? null,
         state: session.state,
         quickstart: Boolean(session.quickstart),
         hostPlayerId: session.host_player_id,
       },
+      dlAvatarUrl: getSetting(db, 'dl_avatar_url') || null,
       viewer: { playerId: viewerPlayerId, role: viewerRole },
       aiConfig,
       aiStatus: aiEngine.getStatus(sessionId),
@@ -434,12 +444,12 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
               summary: scenarioRow.summary,
               body: scenarioRow.body,
               licenseNote: scenarioRow.license_note,
-              sceneNames: (JSON.parse(scenarioRow.scenes_json) as ScenarioCatalogScene[]).map((s) => s.name),
+              sceneNames: scenesOfRow(scenarioRow).map((s) => s.name),
             }
           : undefined,
       // 設定メモと共鳴表は真相を含むので、PLと観戦には送らない
       mysteries: viewerRole === 'host' ? mysteries : undefined,
-      npcs: viewerRole === 'host' ? npcs : npcs.filter((n) => spoken.has(`npc:${n.name}`)).map(({ note: _note, ...npc }) => npc),
+      npcs: viewerRole === 'host' ? npcs : npcs.filter((n) => spoken.has(`npc:${n.name}`)).map(({ note: _note, voice: _voice, ...npc }) => npc),
       customSkills,
       handouts,
       round: rebuilt.round,
@@ -467,7 +477,22 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
     }
   };
 
-  aiEngine = new AiDlEngine(db, (sid) => broadcastSnapshot(sid));
+  const speech = new SpeechQueue(
+    db,
+    getTtsUrl,
+    (sessionId, clip) => {
+      const message = JSON.stringify({ type: 'speech', clip });
+      for (const [ws, meta] of wsClients.entries()) {
+        // 途中で抜けた人には送らない
+        if (meta.roomId === sessionId && ws.readyState === WebSocket.OPEN && getMember(sessionId, meta.playerId)) ws.send(message);
+      }
+    },
+    (sessionId, message) => {
+      appendEvent(db, sessionId, 'host_notice', { message }, getSession(sessionId)!.host_player_id);
+      broadcastSnapshot(sessionId);
+    },
+  );
+  aiEngine = new AiDlEngine(db, (sid) => broadcastSnapshot(sid), (event) => speech.enqueue(event));
 
   // 秘密メッセージとルール質問はすぐに、行動宣言は全員そろってからAI-DLへ渡す
   const maybeStartAiOnChat = (
@@ -527,7 +552,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
     if (!aiConfig.aiDlEnabled) return;
     const rebuilt = rebuildSessionState(db, sessionId);
     if (rebuilt.pendingChecks.length === 0 && rebuilt.pendingEchoes.length === 0 && !rebuilt.pendingApproval) {
-      void aiEngine.runTurn(sessionId, { skipGate: true });
+      void aiEngine.runTurn(sessionId, { skipGate: true, afterChecks: true });
     }
   };
 
@@ -626,25 +651,15 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
 
       if (actionType === 'dl_narration') {
         if (!isHost) throw new Error('ホストのみ操作できます');
-        const rawSegs = Array.isArray(msg.segments) ? msg.segments : [];
-        const segments: NarrationSegment[] = rawSegs
-          .map((s) => {
-            const item = s as Record<string, unknown>;
-            return {
-              speaker: typeof item.speaker === 'string' && item.speaker.trim() ? item.speaker.trim() : 'narration',
-              ...(typeof item.expression === 'string' && item.expression.trim()
-                ? { expression: item.expression.trim() }
-                : {}),
-              text: typeof item.text === 'string' ? item.text.trim() : '',
-            };
-          })
-          .filter((s) => s.text.length > 0);
+        const segments = normalizeSegments(Array.isArray(msg.segments) ? msg.segments : []);
         if (segments.length === 0) throw new Error('描写が空です');
         const sceneTitle = typeof msg.sceneTitle === 'string' && msg.sceneTitle.trim() ? msg.sceneTitle.trim() : undefined;
-        appendEvent(db, meta.roomId, 'dl_narration', {
-          segments,
-          ...(sceneTitle ? { sceneTitle } : {}),
-        });
+        speech.enqueue(
+          appendEvent(db, meta.roomId, 'dl_narration', {
+            segments,
+            ...(sceneTitle ? { sceneTitle } : {}),
+          }),
+        );
         broadcastSnapshot(meta.roomId);
         return;
       }
@@ -1196,6 +1211,26 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
         return;
       }
 
+      if (actionType === 'set_scene') {
+        if (!isHost) throw new Error('ホストのみ操作できます');
+        const characterId = typeof msg.characterId === 'string' ? msg.characterId : '';
+        const sceneTitle = typeof msg.sceneTitle === 'string' ? msg.sceneTitle.trim() : '';
+        const charRow = db
+          .prepare(
+            `SELECT c.id, c.name FROM session_members sm JOIN characters c ON c.id = sm.character_id
+             WHERE sm.session_id = ? AND c.id = ?`,
+          )
+          .get(meta.roomId, characterId) as { id: string; name: string } | undefined;
+        if (!charRow || !sceneTitle) throw new Error('キャラクターまたは場面名が不正です');
+        appendEvent(db, meta.roomId, 'scene_changed', {
+          sceneTitle,
+          characterIds: [charRow.id],
+          characterNames: [charRow.name],
+        });
+        broadcastSnapshot(meta.roomId);
+        return;
+      }
+
       if (actionType === 'rewind') {
         if (!isHost) throw new Error('ホストのみ操作できます');
         const targetSeq = Number(msg.targetSeq);
@@ -1313,18 +1348,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
       if (actionType === 'edit_narration') {
         if (!isHost) throw new Error('ホストのみ操作できます');
         const targetEventId = typeof msg.targetEventId === 'string' ? msg.targetEventId : '';
-        const rawSegs = Array.isArray(msg.segments) ? msg.segments : [];
-        const segments: NarrationSegment[] = rawSegs
-          .map((s) => {
-            const item = s as Record<string, unknown>;
-            return {
-              speaker: typeof item.speaker === 'string' && item.speaker.trim() ? item.speaker.trim() : 'narration',
-              ...(typeof item.expression === 'string' && item.expression.trim() ? { expression: item.expression.trim() } : {}),
-              ...(typeof item.style === 'string' && item.style.trim() ? { style: item.style.trim() } : {}),
-              text: typeof item.text === 'string' ? item.text.trim() : '',
-            };
-          })
-          .filter((s) => s.text.length > 0);
+        const segments = normalizeSegments(Array.isArray(msg.segments) ? msg.segments : []);
         if (!targetEventId || segments.length === 0) throw new Error('編集対象または本文が不正です');
         appendEvent(db, meta.roomId, 'dl_narration_edited', { targetEventId, segments });
         broadcastSnapshot(meta.roomId);
@@ -1345,27 +1369,18 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
         const rebuilt = rebuildSessionState(db, meta.roomId);
         const pending = rebuilt.pendingApproval;
         if (!pending) throw new Error('確認待ちの描写がありません');
-        const rawSegs = Array.isArray(msg.segments) ? msg.segments : pending.segments;
-        const segments: NarrationSegment[] = rawSegs
-          .map((s) => {
-            const item = s as Record<string, unknown>;
-            return {
-              speaker: typeof item.speaker === 'string' && item.speaker.trim() ? item.speaker.trim() : 'narration',
-              ...(typeof item.expression === 'string' && item.expression.trim() ? { expression: item.expression.trim() } : {}),
-              ...(typeof item.style === 'string' && item.style.trim() ? { style: item.style.trim() } : {}),
-              text: typeof item.text === 'string' ? item.text.trim() : '',
-            };
-          })
-          .filter((s) => s.text.length > 0);
+        const segments = normalizeSegments(Array.isArray(msg.segments) ? msg.segments : pending.segments);
         if (segments.length === 0) throw new Error('公開する描写が空です');
         appendEvent(db, meta.roomId, 'dl_narration_pending_resolved', {
           targetEventId: pending.eventId,
           resolution: 'approved',
         });
-        appendEvent(db, meta.roomId, 'dl_narration', {
-          aiTurnId: pending.aiTurnId,
-          segments,
-        });
+        speech.enqueue(
+          appendEvent(db, meta.roomId, 'dl_narration', {
+            aiTurnId: pending.aiTurnId,
+            segments,
+          }),
+        );
         broadcastSnapshot(meta.roomId);
         return;
       }
@@ -1554,6 +1569,30 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
           const runtime = buildRuntimeConfigFromInput(db, body);
           const result = await testLlmConnection(runtime);
           sendJson(res, 200, result);
+          return;
+        }
+
+        if (path === '/api/settings' && (method === 'GET' || method === 'PUT')) {
+          if (method === 'PUT') {
+            const body = await readJsonBody(req);
+            const nextTtsUrl = typeof body.ttsUrl === 'string' ? body.ttsUrl.trim().replace(/\/+$/, '') : undefined;
+            const nextAvatarUrl = typeof body.dlAvatarUrl === 'string' ? body.dlAvatarUrl : undefined;
+            if (nextTtsUrl && !(/^https?:\/\//.test(nextTtsUrl) && URL.canParse(nextTtsUrl))) {
+              sendJson(res, 400, { error: '読み上げの接続先は http:// か https:// で始まるURLにしてください' });
+              return;
+            }
+            if (nextAvatarUrl && !nextAvatarUrl.startsWith('/uploads/')) {
+              sendJson(res, 400, { error: '画像の指定が不正です' });
+              return;
+            }
+            if (nextTtsUrl !== undefined) setSetting(db, 'tts_url', nextTtsUrl);
+            if (nextAvatarUrl !== undefined) setSetting(db, 'dl_avatar_url', nextAvatarUrl);
+          }
+          const ttsUrl = getTtsUrl();
+          const ttsOk =
+            ttsUrl !== '' &&
+            (await fetch(`${ttsUrl}/models`, { signal: AbortSignal.timeout(3000) }).then((r) => r.ok, () => false));
+          sendJson(res, 200, { ttsUrl, ttsOk, dlAvatarUrl: getSetting(db, 'dl_avatar_url') ?? '' });
           return;
         }
 
@@ -1894,7 +1933,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
           return;
         }
 
-        const roomMatch = /^\/api\/rooms\/([^/]+)(?:\/(join|member|state|handover|export|prep|memory))?(?:\/([^/]+))?$/.exec(path);
+        const roomMatch = /^\/api\/rooms\/([^/]+)(?:\/(join|member|state|handover|export|prep|memory|voices))?(?:\/([^/]+))?$/.exec(path);
         if (roomMatch) {
           const roomId = roomMatch[1]!;
           const sub = roomMatch[2];
@@ -2107,6 +2146,49 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
             return;
           }
 
+          if (sub === 'voices') {
+            if (member.role !== 'host') {
+              sendJson(res, 403, { error: 'ホストのみ声を設定できます' });
+              return;
+            }
+            if (method === 'GET') {
+              sendJson(res, 200, { voices: listVoices(db, roomId) });
+              return;
+            }
+            const body = await readJsonBody(req, 4 * 1024 * 1024);
+            const str = (key: string): string => (typeof body[key] === 'string' ? body[key].trim() : '');
+            const caption = str('caption');
+            const text = str('text');
+            const audio = str('audio');
+            if (audio && !(text && isWav(audio))) {
+              sendJson(res, 400, { error: 'WAV形式の音声と、その音声で話している言葉を指定してください' });
+              return;
+            }
+            // 試聴用の音声を1本作る。録音を渡されたら、その声で見本の文を読む
+            if (method === 'POST' && (audio || caption)) {
+              const ttsUrl = getTtsUrl();
+              if (!ttsUrl) {
+                sendJson(res, 400, { error: '設定画面で読み上げの接続先を入力してください' });
+                return;
+              }
+              try {
+                sendJson(
+                  res,
+                  200,
+                  audio ? { audio: await speakWith(ttsUrl, { text, audio }, SAMPLE_TEXT) } : await makeSample(ttsUrl, caption),
+                );
+              } catch (err) {
+                sendJson(res, 502, { error: (err as Error).message });
+              }
+              return;
+            }
+            if (method === 'PUT' && audio && str('speaker')) {
+              saveVoice(db, roomId, str('speaker'), { caption, text, audio });
+              sendJson(res, 200, { voices: listVoices(db, roomId) });
+              return;
+            }
+          }
+
           if (sub === 'memory') {
             if (member.role !== 'host') {
               sendJson(res, 403, { error: 'ホストのみ記憶を操作できます' });
@@ -2218,6 +2300,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
     db,
     async close() {
       aiEngine.dispose();
+      speech.dispose();
       for (const ws of wsClients.keys()) ws.close();
       wsClients.clear();
       await new Promise<void>((res, rej) => wss.close((err) => (err ? rej(err) : res())));

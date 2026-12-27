@@ -4,15 +4,16 @@ import { openDatabase } from '../db.ts';
 import { appendEvent, rebuildSessionState } from '../events.ts';
 import { decryptSecret, encryptSecret, maskLast4 } from './crypto.ts';
 import { dedupeDecisions } from './engine.ts';
-import { validateGateDecision, type GateValidationContext } from './gate.ts';
+import { parseMoves, validateGateDecision, type GateValidationContext } from './gate.ts';
 import {
   detectSecretLeak,
   filterPcSegments,
   parseNarrationOutput,
   stripTtsTags,
+  takeResonanceMark,
 } from './parser.ts';
 import { formatRoundDirective, type PromptMember } from './prompt.ts';
-import { executeNarrationTool, narrationToolDefs, searchRuleData } from './tools.ts';
+import { executeNarrationTool, searchRuleData } from './tools.ts';
 
 function createSeededSession() {
   const db = openDatabase(':memory:');
@@ -81,6 +82,17 @@ test('parseNarrationOutput・stripTtsTags・filterPcSegments・detectSecretLeak'
   assert.equal(fenced.strict, false);
   assert.equal(stripTtsTags(fenced.segments[0]!.text), '誰だ');
 
+  // 壊れたJSONからも区切りを拾う（実機で出た崩れ方: かっこの不足、かっこの余り、語のくり返しによる途切れ）
+  const lines = '{"segments":[{"speaker":"narration","text":"風の音。"},{"speaker":"npc:管理人","expression":"驚","text":"\\"誰\\"だ。"';
+  const salvaged = [
+    { speaker: 'narration', text: '風の音。' },
+    { speaker: 'npc:管理人', expression: '驚', text: '"誰"だ。' },
+  ];
+  assert.deepEqual(parseNarrationOutput(`${lines}]}`).segments, salvaged);
+  assert.deepEqual(parseNarrationOutput(`${lines}}}]}`).segments, salvaged);
+  assert.deepEqual(parseNarrationOutput(`${lines.slice(0, -1)}being being be`).segments, salvaged);
+  assert.equal(parseNarrationOutput(`${lines}]}`).parsedAsJson, false);
+
   const fallback = parseNarrationOutput('JSONではない生の描写テキスト');
   assert.equal(fallback.parsedAsJson, false);
   assert.equal(fallback.segments[0]?.speaker, 'narration');
@@ -105,12 +117,49 @@ test('parseNarrationOutput・stripTtsTags・filterPcSegments・detectSecretLeak'
   );
   assert.ok(leaks.includes('水無瀬葵'));
 
+  const givenName = [{ speaker: 'npc:佐伯', text: '……葵は、安らげる。' }];
+  assert.deepEqual(detectSecretLeak(givenName, ['少女の名は「水無瀬 葵」。'], []), ['葵']);
+  assert.deepEqual(detectSecretLeak(givenName, ['少女の名は「水無瀬 葵」。'], ['【黒田 誠】葵という子を捜していた']), []);
+
   const noLeak = detectSecretLeak(
     [{ speaker: 'narration', text: '廃洋館は静かだ。' }],
     ['秘密の鍵は「真鍮の鍵」。'],
     ['廃洋館を調査する。'],
   );
   assert.equal(noLeak.length, 0);
+});
+
+test('parseMoves は存在するPCと場面一覧にある名前だけを返す', () => {
+  const scenes = [{ name: '書斎' }, { name: 'ガレージ' }];
+  const pcs = [
+    { playerId: 'p1', characterId: 'c1', characterName: '佐倉 遥' },
+    { playerId: 'p2', characterId: 'c2', characterName: '黒田 誠' },
+  ];
+  const parse = (raw: unknown) => Object.fromEntries(parseMoves(raw, scenes, pcs));
+  assert.deepEqual(parse({ move: { pcs: ['遥', '黒田 誠', '管理人', 3], to: '書斎' } }), { c1: '書斎', c2: '書斎' });
+  assert.deepEqual(parse({ move: { pcs: ['佐倉 遥'], to: '屋上' } }), {});
+  assert.deepEqual(parse({ move: null }), {});
+  const locked = { pcs: ['佐倉 遥'], to: '書斎', after_check: true };
+  assert.deepEqual(parse({ move: locked, check: 'skill' }), {});
+  assert.deepEqual(parse({ move: locked, check: 'none' }), { c1: '書斎' });
+  // 同じ姓のPCがいるときは、姓だけの答えを使わない
+  const siblings = [...pcs, { playerId: 'p3', characterId: 'c3', characterName: '佐倉 蓮' }];
+  assert.deepEqual(Object.fromEntries(parseMoves({ move: { pcs: ['佐倉', '蓮'], to: '書斎' } }, scenes, siblings)), { c3: '書斎' });
+  assert.deepEqual(parse({ scenes: { '佐倉 遥': ' 書斎 ', 黒田: 'ガレージ'.normalize('NFD') } }), { c1: '書斎', c2: 'ガレージ' });
+  assert.deepEqual(parse({ scenes: { '佐倉 遥': '屋上', 管理人: '書斎', '黒田 誠': 3 } }), {});
+  for (const raw of [null, {}, { scenes: '書斎' }, { scenes: null }]) assert.deepEqual(parse(raw), {});
+});
+
+test('scene_changed は指定したPCだけを動かし、指定がなければ全員を動かす', () => {
+  const { db } = createSeededSession();
+  const scenes = () => rebuildSessionState(db, 's1').charScenes;
+  assert.deepEqual(scenes(), { c1: '書斎' });
+  appendEvent(db, 's1', 'scene_changed', { sceneTitle: '地下室', characterIds: ['c2'] });
+  assert.equal(scenes().c1, '書斎');
+  assert.equal(rebuildSessionState(db, 's1').sceneTitle, '地下室');
+  appendEvent(db, 's1', 'scene_changed', { sceneTitle: '玄関' });
+  assert.equal(scenes().c1, '玄関');
+  db.close();
 });
 
 test('validateGateDecision は5種別を受け入れ、不正値を拒否する', () => {
@@ -173,6 +222,23 @@ test('validateGateDecision は5種別を受け入れ、不正値を拒否する'
   );
 });
 
+test('takeResonanceMark は書き写された共鳴判定の行を除き、強度と感情を読む', () => {
+  const n = (text: string) => ({ speaker: 'narration', text });
+  const npc = { speaker: 'npc:少女', text: '大丈夫？' };
+  for (const line of [
+    '★共鳴判定(強度4+@／上昇1) ∞共鳴感情：恐怖(情念)、孤独(傷)',
+    '★共鳴判定が発生する。強度4+@／上昇1 ∞共鳴感情：恐怖(情念)、孤独(傷)',
+    '共鳴判定（強度：４／上昇１）感情: 恐怖、孤独',
+  ]) {
+    const r = takeResonanceMark([n('骨を拾った。'), n(`冷たい。\n${line}`), npc]);
+    assert.deepEqual([r.mark?.strength, r.mark?.increase, r.mark?.emotions], [4, 1, ['恐怖', '孤独']]);
+    assert.deepEqual(r.before, [n('骨を拾った。'), n('冷たい。')]);
+    assert.deepEqual(r.rest, [n('骨を拾った。'), n('冷たい。'), npc]);
+  }
+  const plain = [n('共鳴判定の直後、胸の奥が熱くなる。'), npc];
+  assert.deepEqual(takeResonanceMark(plain), { mark: null, before: plain, rest: plain });
+});
+
 test('dedupeDecisions は宣言者ごとに重複した共鳴判定とPC同士の対抗判定をまとめる', () => {
   const pc = (id: string) => ({ playerId: id, characterId: id, characterName: id });
   const side = (id: string) => ({ isPc: true, pc: pc(id), skillId: 'undo', skillName: '＊運動' });
@@ -203,18 +269,7 @@ test('executeNarrationTool はダメージ・回復・MP・状態・ラウンド
     customSkills: [],
     scenarioBody: '書斎には古い日記がある。\n\n地下室には真鍮の鍵が隠されている。',
     publicHandout: '全員に届く導入メモ',
-    scenes: [{ name: '書斎' }, { name: '地下室', note: '鍵を開けて降りたとき' }],
   };
-
-  // 場面の切り替えは場面一覧にある場面だけ
-  const changeScene = (scene: string) =>
-    executeNarrationTool({ id: '0', name: 'change_scene', rawArguments: '{}', args: { scene } }, baseCtx).ok;
-  assert.equal(changeScene('屋上'), false);
-  assert.equal(changeScene('地下室'), true);
-  assert.equal(rebuildSessionState(db, 's1').sceneTitle, '地下室');
-  const sceneTool = (scenes: typeof baseCtx.scenes) => narrationToolDefs(scenes).find((t) => t.function.name === 'change_scene');
-  assert.equal(sceneTool([]), undefined);
-  assert.match(sceneTool(baseCtx.scenes)!.function.description ?? '', /地下室: 鍵を開けて降りたとき/);
 
   // 半分以上ダメージで気絶判定フラグが立つ
   const dmgHalf = executeNarrationTool(

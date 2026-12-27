@@ -264,6 +264,7 @@ test('AI-DL E2E: プリセット・接続テスト・gate再試行・ツール�
     summary: '廃洋館を調査する',
     body: '書斎には古い日記がある。鏡の間に入ると共鳴判定が発生する。',
     publicHandout: '洋館を調べに来ている。',
+    scenes: [{ name: '廊下' }, { name: '書斎', note: '書斎の前に来たとき' }],
     npcs: [{ id: 'n1', name: '管理人', initial: '管', note: '無口' }],
     mysteries: [
       {
@@ -317,7 +318,8 @@ test('AI-DL E2E: プリセット・接続テスト・gate再試行・ツール�
     if (sys.includes('判定係')) {
       gateCalls++;
       if (gateCalls === 1) return { content: '{"check":"bad"}' };
-      return { content: '{"check":"skill","character":"佐倉 遥","skills":["聞き耳","＊知覚"]}' };
+      assert.match(sys, /- 書斎: 書斎の前に来たとき/);
+      return { content: '{"move":{"pcs":["佐倉 遥"],"to":"書斎"},"check":"skill","character":"佐倉 遥","skills":["聞き耳","＊知覚"]}' };
     }
     return { content: '{"segments":[{"speaker":"narration","text":"扉の奥から音がした。"}]}' };
   });
@@ -329,11 +331,15 @@ test('AI-DL E2E: プリセット・接続テスト・gate再試行・ツール�
   assert.equal(gateCalls, 2);
   const pending = ((pendingSnap.snapshot as JsonObj).pendingChecks as JsonObj[])[0]!;
   assert.equal(pending.skillId, 'kikimimi');
+  assert.equal(((pendingSnap.snapshot as JsonObj).session as JsonObj).sceneTitle, '書斎');
 
   // 2) PLがロール -> ツール(note_fact + apply_damage) -> PC代弁除外 + 秘密漏れ確認パネルへ
   let narPhase = 0;
   mock.setHandler((body) => {
     const msgs = body.messages as JsonObj[];
+    // 秘匿ハンドアウトの中身は全体向けの描写に渡さない
+    assert.equal(String(msgs[0]?.content).includes('蒼い鍵'), false);
+    if (String(msgs[0]?.content).includes('場面係')) return { content: '{"scenes":{"佐倉 遥":"書斎"}}' };
     const lastRole = String(msgs[msgs.length - 1]?.role ?? '');
     if (lastRole === 'tool') {
       return {
@@ -351,6 +357,7 @@ test('AI-DL E2E: プリセット・接続テスト・gate再試行・ツール�
         toolCalls: [
           { id: 't1', name: 'apply_damage', args: { character: '佐倉 遥', formula: '2', source: '衝撃' } },
           { id: 't2', name: 'note_fact', args: { text: '扉の奥に風がある' } },
+          { id: 't3', name: 'reveal_handout', args: { id: 'key', text: '蒼い鍵は少女のもの' } },
         ],
       };
     }
@@ -371,6 +378,7 @@ test('AI-DL E2E: プリセット・接続テスト・gate再試行・ツール�
   const hostEvents = (approvalSnap.snapshot as JsonObj).events as JsonObj[];
   assert.ok(hostEvents.some((e) => e.type === 'host_notice' && String((e.payload as JsonObj).message).includes('除外')));
   assert.ok(hostEvents.some((e) => e.type === 'stat_adjusted'));
+  assert.equal(hostEvents.some((e) => e.type === 'handout_revealed'), false);
 
   // 3) 承認して公開
   hostWs.send({ type: 'approve_pending_narration' });
@@ -435,7 +443,7 @@ test('AI-DL E2E: チャット送信でAI-DLへ渡り、生成中は受け付け�
   const mock = await startMockLlm();
   const dir = mkdtempSync(join(tmpdir(), 'emoklore-ai-chat-'));
   const scenarioCatalogDir = join(dir, 'scenarios');
-  const scenarioId = writeCatalogScenario(scenarioCatalogDir, 'chat-test');
+  const scenarioId = writeCatalogScenario(scenarioCatalogDir, 'chat-test', { scenes: [{ name: '廊下' }, { name: '右の部屋' }, { name: '左の部屋' }] });
   const app = createAppServer({
     dbPath: join(dir, 'test.sqlite'),
     uploadsDir: join(dir, 'uploads'),
@@ -462,7 +470,7 @@ test('AI-DL E2E: チャット送信でAI-DLへ渡り、生成中は受け付け�
   const presetRes = await api(baseUrl, '/api/llm/presets', {
     method: 'POST',
     token: hostToken,
-    body: { name: 'MockLLM', baseUrl: mock.url, model: 'mock-model', supportsTools: false, isDefault: true },
+    body: { name: 'MockLLM', baseUrl: mock.url, model: 'mock-model', supportsTools: false, isDefault: true, sampling: { temperature: 0.7 } },
   });
   const presetId = (presetRes.data.preset as JsonObj).id as string;
 
@@ -559,12 +567,16 @@ test('AI-DL E2E: チャット送信でAI-DLへ渡り、生成中は受け付け�
   await pl2Ws.next((m) => hasText(m, '行動への描写です。'));
   await waitIdle();
   assert.equal(mock.requests.length, before + 2);
+  // gateだけtemperatureを0にし、描写はプリセットのまま
+  assert.deepEqual(mock.requests.slice(-2).map((r) => r.temperature), [0, 0.7]);
 
   // 全員そろうと自動で進み、宣言した人ごとに判定の要否が確認される
   mock.setHandler((body) => {
     const user = String((body.messages as JsonObj[]).at(-1)?.content ?? '');
     const who = /「(.+?)」の最後の行動宣言について/.exec(user)?.[1];
     if (who) return { content: JSON.stringify({ check: 'skill', character: who, skills: ['聞き耳'] }) };
+    // 判定のあとに、移動できたPCだけの場面が変わる
+    if (user.includes('いまいる場面')) return { content: '{"scenes":{"佐倉 遥":"右の部屋","黒田 誠":"廊下"}}' };
     return { content: '{"segments":[{"speaker":"narration","text":"全員分の描写です。"}]}' };
   });
   pl1Ws.send({ type: 'chat', kind: 'action', text: '右の部屋で耳を澄ます' });
@@ -580,6 +592,38 @@ test('AI-DL E2E: チャット送信でAI-DLへ渡り、生成中は受け付け�
   pl2Ws.send({ type: 'roll_check', checkId: checks[1]!.checkId });
   await pl2Ws.next((m) => hasText(m, '全員分の描写です。'));
   await waitIdle();
+  const sceneOf = async (token: string) => ((await api(baseUrl, `/api/rooms/${roomId}/state`, { token })).data.session as JsonObj).sceneTitle;
+  assert.deepEqual([await sceneOf(pl1Token), await sceneOf(pl2Token)], ['右の部屋', '廊下']);
+
+  // 描写に書き写された共鳴判定の行は表示されず、その場にいるPCだけに依頼される。振った直後の書き写しでは依頼しない
+  mock.setHandler((body) => {
+    const user = String((body.messages as JsonObj[]).at(-1)?.content ?? '');
+    if (user.includes('判定のJSON')) return { content: '{"check":"none"}' };
+    if (user.includes('いまいる場面')) return { content: '{"scenes":{}}' };
+    return { content: JSON.stringify({ segments: ['骨を拾った。', '★共鳴判定(強度4+@／上昇1) ∞共鳴感情：恐怖(情念)、孤独(傷)', '判定の先の話。'].map((text) => ({ speaker: 'narration', text })) }) };
+  });
+  pl1Ws.send({ type: 'chat', kind: 'action', text: '骨を拾う' });
+  pl1Ws.send({ type: 'proceed' });
+  const marked = (await hostWs.next((m) => hasText(m, '骨を拾った。') && ((m.snapshot as JsonObj).pendingChecks as JsonObj[]).length > 0)).snapshot as JsonObj;
+  const [markCheck, ...others] = marked.pendingChecks as JsonObj[];
+  assert.deepEqual([others.length, markCheck!.characterName, markCheck!.kind, markCheck!.strength, markCheck!.emotion], [0, '佐倉 遥', 'resonance', 4, '孤独']);
+  const markedText = JSON.stringify((marked.events as JsonObj[]).filter((e) => e.type === 'dl_narration'));
+  assert.doesNotMatch(markedText, /強度|判定の先の話/);
+  assert.match(JSON.stringify(marked.events), /加算がある指定/);
+  await waitIdle();
+  pl1Ws.send({ type: 'roll_check', checkId: markCheck!.checkId });
+  await hostWs.next((m) => hasText(m, '判定の先の話。'));
+  await waitIdle();
+  const afterMark = (await api(baseUrl, `/api/rooms/${roomId}/state`, { token: hostToken })).data;
+  assert.equal((afterMark.pendingChecks as JsonObj[]).length, 0);
+  assert.doesNotMatch(JSON.stringify((afterMark.events as JsonObj[]).filter((e) => e.type === 'dl_narration')), /強度/);
+
+  // ホストだけがPCごとに場面を変えられる
+  pl1Ws.send({ type: 'set_scene', characterId: char2, sceneTitle: '左の部屋' });
+  assert.match(String((await pl1Ws.next((m) => m.type === 'error')).message), /ホスト/);
+  hostWs.send({ type: 'set_scene', characterId: char2, sceneTitle: '左の部屋' });
+  await pl2Ws.next((m) => m.type === 'snapshot' && ((m.snapshot as JsonObj).session as JsonObj).sceneTitle === '左の部屋');
+  assert.equal(await sceneOf(pl1Token), '右の部屋');
 
   // AI-DL生成中はチャットを受け付けない
   let release!: () => void;
@@ -614,6 +658,7 @@ test('AI-DL E2E: チャット送信でAI-DLへ渡り、生成中は受け付け�
   // 秘密メッセージは送信元PLとホストだけに返る
   pl1Ws.send({ type: 'chat', kind: 'secret_to_dl', text: '実は鍵を持っています' });
   const secretSnap = await pl1Ws.next((m) => hasText(m, 'ひみつの返答です。'));
+  assert.match(JSON.stringify(mock.requests.at(-1)), /実は鍵を持っています/);
   const secretEv = ((secretSnap.snapshot as JsonObj).events as JsonObj[]).find((e) => e.type === 'dl_secret')!;
   assert.equal(secretEv.visibleTo, (pl1Reg.data.player as JsonObj).id);
   await hostWs.next((m) => hasText(m, 'ひみつの返答です。'));
@@ -630,6 +675,7 @@ test('AI-DL E2E: チャット送信でAI-DLへ渡り、生成中は受け付け�
     (e) => e.type === 'dl_narration' && (e.payload as JsonObj).isRuleAnswer === true,
   );
   assert.ok(ruleEv);
+  assert.doesNotMatch(JSON.stringify(mock.requests.at(-1)), /実は鍵を持っています|ひみつの返答です/);
   await waitIdle();
 
   // 残響を持つPLが判定を振ると、エコーを使うか決めるまでAI-DLは描写しない

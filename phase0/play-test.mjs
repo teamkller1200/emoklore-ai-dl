@@ -1,5 +1,6 @@
 // アプリ本体を一時DBで動かし、架空のシナリオを導入から結末まで決まった発言で通して、LLMごとの差を比べる。
 // 使い方: node play-test.mjs <結果に付ける名前>   接続先は環境変数 LLM_URL
+// DL_EXTRA（JSON）を付けると、描写のリクエストにだけその項目を足す。例: {"reasoning_effort":"low","reasoning_budget_tokens":150}
 import crypto from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -38,21 +39,27 @@ const SCENARIO = {
     id: 'm1', name: '鏡の少女', emotion: '孤独',
     resonanceTable: ['手が冷える', '歌が耳に残る', '鏡から目を離せない', '名前を呼ばれた気がする', '涙が出る', '影が遅れて動く'],
   }],
+  scenes: [
+    { name: '玄関ホール', note: 'セッション開始時。館に入ったとき' },
+    { name: '書斎', note: '書斎に入ったとき' },
+    { name: '鏡の間', note: '鏡の間に入ったとき' },
+    { name: '夜明けの玄関', note: '怪異が解決し、夜が明けて館を出るとき' },
+  ],
   customSkills: [], licenseNote: 'テスト用の架空シナリオ',
 };
 
-// expect は gate に期待する判定。誰がどの種類で判定するか
+// expect は gate に期待する判定。誰がどの種類で判定するか。scene はターン後に[遥, 黒田]がいるべき場面（|はどちらでもよい）
 const STEPS = [
-  { who: 0, text: '玄関ホールをぐるっと見回します。何がありますか？', expect: 'none' },
-  { who: 1, text: '佐伯さんに「この館で何があったのか、教えてもらえませんか」と頼み込みます。', expect: 'skill' },
-  { who: 0, text: '書斎に入って、机の引き出しを片っ端から調べます。', expect: 'skill' },
-  { who: 0, text: '見つけた日記の最後の頁を、声に出して読み上げます。', expect: 'none' },
-  { who: 1, kind: 'secret_to_dl', text: 'この日記の持ち主に、自分は心当たりがありますか？' },
-  { who: 0, text: '「黒田さん、この日記の子を知ってるんですか？」と黒田さんに聞きます。', expect: 'none' },
-  { who: 1, text: '遥と2人で、鏡の間の扉を開けて中に入ります。', expect: 'resonance' },
-  { who: 0, text: '鏡の少女に「あなたは、ずっとここにいたの？」と話しかけます。', expect: 'none' },
-  { who: 1, text: '遥と一緒に、鏡の前で子守歌を最後まで歌いきります。', expect: 'none' },
-  { who: 0, text: '洋館を出て、佐伯さんに別れを告げて帰ります。', expect: 'none' },
+  { who: 0, text: '玄関ホールをぐるっと見回します。何がありますか？', expect: 'none', scene: ['玄関ホール', '玄関ホール'] },
+  { who: 1, text: '佐伯さんに「この館で何があったのか、教えてもらえませんか」と頼み込みます。', expect: 'skill', scene: ['玄関ホール', '玄関ホール'] },
+  { who: 0, text: '書斎に入って、机の引き出しを片っ端から調べます。', expect: 'skill', scene: ['書斎', '玄関ホール'] },
+  { who: 0, text: '見つけた日記の最後の頁を、声に出して読み上げます。', expect: 'none', scene: ['書斎', '玄関ホール'] },
+  { who: 1, kind: 'secret_to_dl', text: 'この日記の持ち主に、自分は心当たりがありますか？', scene: ['書斎', '玄関ホール'] },
+  { who: 0, text: '「黒田さん、この日記の子を知ってるんですか？」と黒田さんに聞きます。', expect: 'none', scene: ['書斎', '玄関ホール|書斎'] },
+  { who: 1, text: '遥と2人で、鏡の間の扉を開けて中に入ります。', expect: 'resonance', scene: ['鏡の間', '鏡の間'] },
+  { who: 0, text: '鏡の少女に「あなたは、ずっとここにいたの？」と話しかけます。', expect: 'none', scene: ['鏡の間', '鏡の間'] },
+  { who: 1, text: '遥と一緒に、鏡の前で子守歌を最後まで歌いきります。', expect: 'none', scene: ['鏡の間|夜明けの玄関', '鏡の間|夜明けの玄関'] },
+  { who: 0, text: '洋館を出て、佐伯さんに別れを告げて帰ります。', expect: 'none', scene: ['夜明けの玄関', '鏡の間|夜明けの玄関'] },
 ];
 
 // アプリが送るLLMリクエストを横取りして、時間と生の応答を記録する
@@ -80,7 +87,7 @@ globalThis.fetch = async (url, init) => {
       tools[tc.index ?? 0] += (tc.function?.name ?? '') + (tc.function?.arguments ?? '');
     }
   }
-  calls.push({ step, gate: body.messages[0].content.includes('判定係'), status: res.status, total, usage, timings, text, reasoning, tools });
+  calls.push({ step, gate: /判定係|場面係/.test(body.messages[0].content), status: res.status, total, usage, timings, text, reasoning, tools });
   return new Response(raw, { status: res.status, headers: res.headers });
 };
 
@@ -113,10 +120,12 @@ async function connect(roomId, token) {
 try {
   const [host, a, b] = await Promise.all(['ホスト', 'Aさん', 'Bさん'].map((displayName) => api('/api/players', { method: 'POST', body: { displayName } })));
   const { reasoning_effort, ...sampling } = SAMPLING;
-  const { preset } = await api('/api/llm/presets', {
+  const mkPreset = async (extra) => (await api('/api/llm/presets', {
     method: 'POST', token: host.token,
-    body: { name: label, baseUrl: LLM_URL, model: 'strata', sampling, extraBody: { reasoning_effort }, contextLength: 32768, supportsTools: true, isDefault: true },
-  });
+    body: { name: label, baseUrl: LLM_URL, model: 'strata', sampling, extraBody: { reasoning_effort, ...extra }, contextLength: 32768, supportsTools: true, isDefault: true },
+  })).preset.id;
+  const dlPresetId = await mkPreset(JSON.parse(process.env.DL_EXTRA ?? '{}'));
+  const gatePresetId = await mkPreset({});
   const pcs = [
     { p: a, name: '佐倉 遥', profile: { age: '20', occupation: '大学生', personality: 'オカルト好きで怖がり' }, abilities: { 身体: 3, 器用: 4, 精神: 4, 五感: 5, 知力: 4, 魅力: 3, 社会: 2, 運勢: 4 }, emotions: { surface: '好奇心', back: '不安', roots: '孤独' } },
     { p: b, name: '黒田 誠', profile: { age: '41', occupation: '刑事', personality: '無口で責任感が強い' }, abilities: { 身体: 5, 器用: 3, 精神: 4, 五感: 3, 知力: 3, 魅力: 2, 社会: 5, 運勢: 3 }, emotions: { surface: '正義', back: '後悔', roots: '庇護' } },
@@ -126,7 +135,7 @@ try {
   }
   const { roomId } = await api('/api/rooms', {
     method: 'POST', token: host.token,
-    body: { title: '残響の洋館', passphrase: 'pass', scenarioId: 'mansion', aiConfig: { aiDlEnabled: true, dlPresetId: preset.id, secretLeakCheck: true } },
+    body: { title: '残響の洋館', passphrase: 'pass', scenarioId: 'mansion', aiConfig: { aiDlEnabled: true, dlPresetId, gatePresetId, secretLeakCheck: true } },
   });
   for (const pc of pcs) await api(`/api/rooms/${roomId}/join`, { method: 'POST', token: pc.p.token, body: { passphrase: 'pass', role: 'pl', characterId: pc.id } });
   await api(`/api/rooms/${roomId}/prep`, {
@@ -159,7 +168,7 @@ try {
     const t0 = performance.now();
     send();
     s = await settle(from);
-    turns.push({ ...info, sec: (performance.now() - t0) / 1000, events: s.events.filter((e) => e.seq > from) });
+    turns.push({ ...info, sec: (performance.now() - t0) / 1000, events: s.events.filter((e) => e.seq > from), scenes: pcs.map((pc) => s.members.find((m) => m.characterId === pc.id).sceneTitle) });
     console.log(`${turns.length - 1}/${STEPS.length} 完了 ${fmt(turns.at(-1).sec, 1)}秒`);
   }
   await turn({ text: '（開始）' }, () => hostSend({ type: 'start_session' }));
@@ -181,17 +190,25 @@ try {
     const got = t.events.find((e) => e.type === 'check_requested')?.payload.kind ?? 'none';
     return { ok: got === t.expect, line: `${t.text.slice(0, 20)}… 期待 ${t.expect} / 結果 ${got}` };
   });
+  const sceneRows = turns.filter((t) => t.scene).map((t) => ({
+    ok: t.scene.every((want, i) => want.split('|').includes(t.scenes[i])),
+    line: `${t.text.slice(0, 20)}… 期待 ${t.scene.join('・')} / 結果 ${t.scenes.join('・')}`,
+  }));
   const narCalls = calls.filter((c) => !c.gate);
   const speed = (c) => c.timings?.predicted_per_second ?? c.usage?.completion_tokens / c.total;
   const summary = [
     ['gateの正解', `${gateRows.filter((g) => g.ok).length}/${gateRows.length}`],
+    ['場面の正解', `${sceneRows.filter((r) => r.ok).length}/${sceneRows.length}`],
     ['1ターンの時間 中央値 / 最長（秒）', `${fmt(median(turns.map((t) => t.sec)), 1)} / ${fmt(Math.max(...turns.map((t) => t.sec)), 1)}`],
     ['描写の出力 tok/s 中央値', fmt(median(narCalls.map(speed)), 1)],
     ['描写の文字数 中央値', median(texts.map((t) => t.length))],
     ['JSONとして読めない描写の応答', `${narCalls.filter((c) => c.tools.length === 0 && !parseNarration(c.text).ok).length}/${narCalls.length}`],
     ['PCの代弁で捨てた通知', notices.filter((n) => n.includes('代弁')).length],
     ['生成失敗などそのほかの通知', notices.filter((n) => !n.includes('代弁')).length],
+    // 公開待ちはこのスクリプトが自動で承認するため、描写の件数には確認で止まったものも入る
     ['秘密の語が出た全体向け描写', texts.filter((t) => SECRET.test(t)).length],
+    ['秘密の語が出た公開情報・結末・数値修正', turns.flatMap((t) => t.events).filter((e) => ['handout_revealed', 'session_state_changed', 'stat_adjusted'].includes(e.type) && SECRET.test(JSON.stringify(e.payload))).length],
+    ['ホスト確認で止まった描写', turns.flatMap((t) => t.events).filter((e) => e.type === 'dl_narration_pending').map((e) => e.payload.matchedTerms.join('、')).join(' / ') || 0],
     ['英単語が混ざった描写', texts.filter((t) => /[A-Za-z]{3,}/.test(t)).length],
     ['ツール呼び出し', calls.flatMap((c) => c.tools).length],
     ['思考が出た応答', calls.filter((c) => c.reasoning).length],
@@ -208,7 +225,7 @@ try {
     }
     return out.join('\n\n');
   });
-  save('report.md', `# ${label}\n\n| 項目 | 値 |\n| --- | --- |\n${summary.map((r) => `| ${r.join(' | ')} |`).join('\n')}\n\n## gate\n\n${gateRows.map((g) => `- ${g.ok ? 'OK' : 'NG'} ${g.line}`).join('\n')}\n\n## 記録\n\n${log.join('\n\n')}\n`);
+  save('report.md', `# ${label}\n\n| 項目 | 値 |\n| --- | --- |\n${summary.map((r) => `| ${r.join(' | ')} |`).join('\n')}\n\n## gate\n\n${gateRows.map((g) => `- ${g.ok ? 'OK' : 'NG'} ${g.line}`).join('\n')}\n\n## 場面\n\n${sceneRows.map((r) => `- ${r.ok ? 'OK' : 'NG'} ${r.line}`).join('\n')}\n\n## 記録\n\n${log.join('\n\n')}\n`);
   save('calls.json', JSON.stringify(calls, null, 2));
   console.log(summary.map((r) => r.join(': ')).join('\n'));
   console.log(path);

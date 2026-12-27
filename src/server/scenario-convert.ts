@@ -49,7 +49,7 @@ export async function extractScenarioText(filePath: string): Promise<string> {
 }
 
 export function buildLlmConfigFromEnv(env: NodeJS.ProcessEnv = process.env): LlmRuntimeConfig {
-  const baseUrl = env.LLM_URL ?? 'http://127.0.0.1:8080/v1';
+  const baseUrl = env.LLM_URL ?? 'http://127.0.0.1:47831/v1';
   const model = env.LLM_MODEL?.trim();
   if (!model) throw new Error('環境変数 LLM_MODEL を指定してください');
   return {
@@ -58,7 +58,7 @@ export function buildLlmConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Llm
     baseUrl,
     apiKey: env.LLM_API_KEY ?? '',
     model,
-    sampling: { temperature: 0.7, top_p: 0.8, top_k: 20, presence_penalty: 0 },
+    sampling: { temperature: 0.7, top_p: 0.5, top_k: 20, presence_penalty: 0 },
     extraBody: { reasoning_effort: 'none' },
     contextLength: 262144,
     supportsTools: false,

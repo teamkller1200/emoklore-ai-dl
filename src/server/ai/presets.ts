@@ -205,11 +205,11 @@ export function ensureDefaultPreset(db: DatabaseSync): LlmPresetView {
 
   const id = generateId();
   const now = new Date().toISOString();
-  const baseUrl = process.env.LLM_URL ?? 'http://127.0.0.1:8080/v1';
+  const baseUrl = process.env.LLM_URL ?? 'http://127.0.0.1:47831/v1';
   // presence_penalty 1.5 は仮名・漢字の回避で誤字や英単語混入を招くため 0.0 を既定にする（spec.md 2.1節）
   const sampling: LlmSampling = {
     temperature: 0.7,
-    top_p: 0.8,
+    top_p: 0.5,
     top_k: 20,
     presence_penalty: Number(process.env.PRESENCE_PENALTY ?? 0),
   };

@@ -13,6 +13,17 @@ function ensureColumn(
   db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
 }
 
+export function getSetting(db: DatabaseSync, key: string): string | undefined {
+  const row = db.prepare('SELECT value FROM app_settings WHERE key = ?').get(key) as { value: string } | undefined;
+  return row?.value;
+}
+
+export function setSetting(db: DatabaseSync, key: string, value: string): void {
+  db.prepare(
+    'INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+  ).run(key, value);
+}
+
 export function openDatabase(dbPath: string): DatabaseSync {
   if (dbPath !== ':memory:') {
     mkdirSync(dirname(dbPath), { recursive: true });
@@ -146,6 +157,15 @@ export function openDatabase(dbPath: string): DatabaseSync {
       player_id TEXT NOT NULL REFERENCES players(id) ON DELETE CASCADE,
       used INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
+    );
+
+    -- 声の見本。audio はWAVのbase64、text はその音声の言葉。DLの声は全ルーム共通なので session_id が NULL
+    CREATE TABLE IF NOT EXISTS voices (
+      session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+      speaker TEXT NOT NULL,
+      caption TEXT NOT NULL,
+      text TEXT NOT NULL,
+      audio TEXT NOT NULL
     );
   `);
 

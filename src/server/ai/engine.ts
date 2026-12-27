@@ -15,15 +15,18 @@ import {
   invalidateEventsByAiTurn,
   rebuildSessionState,
   type NarrationSegment,
+  type SessionEventRecord,
 } from '../events.ts';
-import { requestChatCompletion, type ChatMessage } from './client.ts';
-import { runGate, type ValidatedGateDecision } from './gate.ts';
+import { requestChatCompletion, type ChatMessage, type ParsedToolCall } from './client.ts';
+import { runGate, runSceneCheck, type ValidatedGateDecision } from './gate.ts';
 import { listMemories, shouldSummarizeMemory, summarizeMemory } from './memory.ts';
 import {
   detectSecretLeak,
   filterPcSegments,
   parseNarrationOutput,
   stripTtsTags,
+  takeResonanceMark,
+  type ResonanceMark,
 } from './parser.ts';
 import {
   parseSessionAiConfig,
@@ -31,13 +34,14 @@ import {
 } from './presets.ts';
 import {
   buildNarrationMessages,
+  visibleLogs,
   type PromptContext,
   type PromptMember,
   type PromptMystery,
   type PromptNpc,
 } from './prompt.ts';
-import type { ScenarioCatalogScene } from '../scenario-catalog.ts';
-import { executeNarrationTool, narrationToolDefs, searchRuleData } from './tools.ts';
+import { scenesOfRow } from '../scenario-catalog.ts';
+import { executeNarrationTool, NARRATION_TOOL_DEFS, searchRuleData } from './tools.ts';
 
 export type AiStatusState =
   | { busy: false }
@@ -82,6 +86,7 @@ interface MemberRowForAi {
 export interface RunTurnOptions {
   skipGate?: boolean;
   extraDirective?: string;
+  afterChecks?: boolean; // 判定の結果で移動できたPCの場面を、描写の前に確かめる
   softenStop?: boolean;
   regenerateReminder?: string;
   secretReplyTo?: { playerId: string; playerName: string; characterName: string | null };
@@ -108,12 +113,18 @@ export function dedupeDecisions(decisions: readonly ValidatedGateDecision[]): Va
 export class AiDlEngine {
   private readonly db: DatabaseSync;
   private readonly onUpdate: (sessionId: string) => void;
+  private readonly onNarration: (event: SessionEventRecord) => void;
   private readonly statuses = new Map<string, AiStatusState>();
   private disposed = false;
 
-  constructor(db: DatabaseSync, onUpdate: (sessionId: string) => void) {
+  constructor(
+    db: DatabaseSync,
+    onUpdate: (sessionId: string) => void,
+    onNarration: (event: SessionEventRecord) => void,
+  ) {
     this.db = db;
     this.onUpdate = onUpdate;
+    this.onNarration = onNarration;
   }
 
   dispose(): void {
@@ -139,7 +150,6 @@ export class AiDlEngine {
     customSkills: SkillDef[];
     scenarioBody: string;
     publicHandout: string;
-    scenes: ScenarioCatalogScene[];
     secretTexts: string[];
   } {
     const session = this.db
@@ -207,6 +217,7 @@ export class AiDlEngine {
         const m = members.find((x) => x.playerId === playerId);
         return text?.trim()
           ? {
+              playerId,
               playerName: m?.displayName ?? playerId,
               characterName: m?.character?.name ?? null,
               text: text.trim(),
@@ -221,9 +232,12 @@ export class AiDlEngine {
     const houseRulesObj = JSON.parse(session.house_rules_json || '{}') as { text?: string };
     const houseRules = typeof houseRulesObj.text === 'string' ? houseRulesObj.text : '';
 
+
     const promptCtx: PromptContext = {
       title: session.title,
       sceneTitle: rebuilt.sceneTitle,
+      charScenes: rebuilt.charScenes,
+      scenes: scenario ? scenesOfRow(scenario) : [],
       quickstart: Boolean(session.quickstart),
       houseRules,
       scenarioSummary: scenario?.summary ?? '',
@@ -250,12 +264,6 @@ export class AiDlEngine {
         : undefined,
     };
 
-    // 場面一覧のないシナリオでは、背景画像のファイル名を場面一覧として使う
-    const listedScenes = JSON.parse(scenario?.scenes_json || '[]') as ScenarioCatalogScene[];
-    const scenes = listedScenes.length > 0
-      ? listedScenes
-      : Object.keys(JSON.parse(scenario?.backgrounds_json || '{}') as Record<string, string>).map((name) => ({ name }));
-
     const dlSecretTexts = events
       .filter((e) => e.type === 'dl_secret' && typeof e.payload.text === 'string')
       .map((e) => String(e.payload.text));
@@ -267,9 +275,42 @@ export class AiDlEngine {
       customSkills,
       scenarioBody: scenario?.body ?? '',
       publicHandout,
-      scenes,
       secretTexts: [...secretHandouts.map((s) => s.text), ...dlSecretTexts],
     };
+  }
+
+  private moveCharacters(sessionId: string, ctx: PromptContext, moves: ReadonlyMap<string, string>): void {
+    const pcs = ctx.members.flatMap((m) => m.character ?? []);
+    const moved = pcs.filter((c) => moves.has(c.id) && moves.get(c.id) !== ctx.charScenes[c.id]);
+    for (const sceneTitle of new Set(moved.map((c) => moves.get(c.id)!))) {
+      const group = moved.filter((c) => moves.get(c.id) === sceneTitle);
+      appendEvent(this.db, sessionId, 'scene_changed', {
+        sceneTitle,
+        ...(group.length < pcs.length
+          ? { characterIds: group.map((c) => c.id), characterNames: group.map((c) => c.name) }
+          : {}),
+      });
+    }
+  }
+
+  // 描写に書き写された共鳴判定の行から、その場にいるPCへの依頼を作る。感情が複数あれば、PCに最も合うものを使う
+  private decisionsFromMark(mark: ResonanceMark, ctx: PromptContext): ValidatedGateDecision[] {
+    if (mark.emotions.length === 0 || mark.strength < 1 || mark.strength > 10) return [];
+    const pcs = ctx.members.flatMap((m) => (m.character ? [{ playerId: m.playerId, ...m.character }] : []));
+    const actorId = ctx.events.findLast((e) => e.type === 'chat' && e.payload.kind === 'action')?.payload.characterId;
+    const here = typeof actorId === 'string' ? ctx.charScenes[actorId] : undefined;
+    return pcs
+      .filter((pc) => here === undefined || ctx.charScenes[pc.id] === here)
+      .map((pc) => {
+        const by = (kind: string) => mark.emotions.find((e) => matchEmotion(pc.emotions, e, ctx.quickstart) === kind);
+        return {
+          check: 'resonance',
+          targets: [{ playerId: pc.playerId, characterId: pc.id, characterName: pc.name }],
+          strength: mark.strength,
+          increase: Math.max(1, mark.increase),
+          emotion: by('exact') ?? by('roots_category') ?? mark.emotions[0]!,
+        };
+      });
   }
 
   private emitCheckEventsFromGate(
@@ -277,6 +318,7 @@ export class AiDlEngine {
     decision: ValidatedGateDecision,
     members: readonly PromptMember[],
     customSkills: readonly SkillDef[],
+    aiTurnId?: string, // 描写と一緒に依頼した判定は、描写を作り直すと取り消される
   ): boolean {
     if (decision.check === 'none') return false;
     const rebuilt = rebuildSessionState(this.db, session.id);
@@ -338,6 +380,7 @@ export class AiDlEngine {
           numDice,
           threshold: decision.strength,
           reason: 'AI-DL共鳴判定依頼（gate）',
+          ...(aiTurnId ? { aiTurnId } : {}),
         });
       }
       return true;
@@ -447,11 +490,12 @@ export class AiDlEngine {
         // 宣言した人ごとに確認する。宣言がなければ最後の発言について1回だけ確認する
         const declarers = rebuildSessionState(this.db, sessionId).declarations.flatMap((id) => {
           const m = members.find((x) => x.playerId === id);
-          return m ? [m.character?.name ?? m.displayName] : [];
+          return m ? [m] : [];
         });
         const decisions: ValidatedGateDecision[] = [];
+        const moves = new Map<string, string>();
         for (const target of declarers.length > 0 ? declarers : [undefined]) {
-          const gateResult = await runGate(gatePreset, promptCtx, target);
+          const gateResult = await runGate(gatePreset, promptCtx, target && (target.character?.name ?? target.displayName));
           if (this.disposed) return;
           if (gateResult.fallbackWarning) {
             appendEvent(
@@ -463,7 +507,12 @@ export class AiDlEngine {
             );
           }
           decisions.push(gateResult.decision);
+          // 移動先の答えが割れたら、本人の宣言を確かめたときの答えを優先する
+          for (const [id, scene] of gateResult.moves) {
+            if (scene !== promptCtx.charScenes[id] && (id === target?.character?.id || !moves.has(id))) moves.set(id, scene);
+          }
         }
+        this.moveCharacters(sessionId, promptCtx, moves);
         let requested = false;
         for (const decision of dedupeDecisions(decisions)) {
           if (this.emitCheckEventsFromGate(session, decision, members, customSkills)) requested = true;
@@ -471,6 +520,16 @@ export class AiDlEngine {
         if (requested) {
           appendEvent(this.db, sessionId, 'declarations_cleared', { actorPlayerId: 'ai-dl' });
           return;
+        }
+      }
+
+      if (opts.afterChecks) {
+        const { promptCtx } = this.loadContext(sessionId, opts, gatePreset.contextLength);
+        if (promptCtx.scenes.length > 0) {
+          this.setStatus(sessionId, { busy: true, stage: 'gate', message: 'AI-DLがPCのいる場面を確認しています…' });
+          const moves = await runSceneCheck(gatePreset, promptCtx);
+          if (this.disposed) return;
+          this.moveCharacters(sessionId, promptCtx, moves);
         }
       }
 
@@ -482,6 +541,23 @@ export class AiDlEngine {
         .map((m) => m.character?.name)
         .filter((n): n is string => Boolean(n));
 
+      // すでに全員が知っている語は秘密として扱わない
+      const publicTexts = [
+        loaded.publicHandout,
+        loaded.promptCtx.scenarioSummary,
+        loaded.promptCtx.title,
+        ...pcNames,
+        ...visibleLogs(loaded.promptCtx.events),
+      ];
+      const findLeak = (segments: readonly NarrationSegment[]): string[] =>
+        aiConfig.secretLeakCheck ? detectSecretLeak(segments, loaded.secretTexts, publicTexts) : [];
+      // ツールに書いた文章も全員の画面や次の描写のプロンプトに出るため、描写と同じ検査をする
+      const toolLeaks = (tc: ParsedToolCall): boolean => {
+        if (['send_secret', 'search_scenario', 'search_rules'].includes(tc.name)) return false;
+        if (opts.secretReplyTo && ['note_fact', 'reveal_handout', 'end_session'].includes(tc.name)) return true;
+        return findLeak([{ speaker: 'narration', text: Object.values(tc.args ?? {}).join('\n') }]).length > 0;
+      };
+
       const callNarration = async (extraReminder?: string): Promise<string> => {
         const ctx = extraReminder
           ? { ...loaded.promptCtx, regenerateReminder: extraReminder }
@@ -492,7 +568,7 @@ export class AiDlEngine {
         for (let round = 0; round < 4; round++) {
           const res = await requestChatCompletion(dlPreset, {
             messages,
-            tools: dlPreset.supportsTools ? narrationToolDefs(loaded.scenes) : undefined,
+            tools: dlPreset.supportsTools ? NARRATION_TOOL_DEFS : undefined,
             toolChoice: dlPreset.supportsTools ? 'auto' : undefined,
             maxTokens: 1200,
             timeoutMs: 60_000,
@@ -512,17 +588,18 @@ export class AiDlEngine {
             })),
           });
           for (const tc of res.toolCalls) {
-            const out = executeNarrationTool(tc, {
-              db: this.db,
-              sessionId,
-              aiTurnId,
-              hostPlayerId: loaded.session.host_player_id,
-              members: loaded.members,
-              customSkills: loaded.customSkills,
-              scenarioBody: loaded.scenarioBody,
-              publicHandout: loaded.publicHandout,
-              scenes: loaded.scenes,
-            });
+            const out = toolLeaks(tc)
+              ? { ok: false, error: '特定のPLだけの秘密が全員に伝わるため、実行しませんでした。秘密を除いて書いてください。' }
+              : executeNarrationTool(tc, {
+                  db: this.db,
+                  sessionId,
+                  aiTurnId,
+                  hostPlayerId: loaded.session.host_player_id,
+                  members: loaded.members,
+                  customSkills: loaded.customSkills,
+                  scenarioBody: loaded.scenarioBody,
+                  publicHandout: loaded.publicHandout,
+                });
             messages.push({
               role: 'tool',
               tool_call_id: tc.id,
@@ -576,6 +653,24 @@ export class AiDlEngine {
       }
 
       const specialReply = Boolean(opts.secretReplyTo || opts.ruleQuestion);
+      let requests: ValidatedGateDecision[] = [];
+      let markNotice = '';
+      if (!specialReply) {
+        const { mark, before, rest } = takeResonanceMark(filtered.kept);
+        // 共鳴判定を振った直後の描写なら、済んだ判定の行を書き写しただけなので依頼しない
+        const events = getActiveEvents(this.db, sessionId);
+        const lastNarration = events.findLastIndex((e) => e.type === 'dl_narration' && e.payload.isRuleAnswer !== true);
+        const alreadyRolled = events.slice(lastNarration + 1).some((e) => e.type === 'check_rolled' && e.payload.kind === 'resonance');
+        if (mark && !alreadyRolled) requests = this.decisionsFromMark(mark, loaded.promptCtx);
+        filtered.kept = requests.length > 0 ? before : rest;
+        if (mark && !alreadyRolled) {
+          markNotice = requests.length === 0
+            ? `描写に共鳴判定の指定がありましたが、読み取れませんでした。必要なら手で依頼してください: ${mark.raw}`
+            : /強度[ :]*\d+[ ]*\+/.test(mark.raw)
+              ? `共鳴判定を強度${mark.strength}で依頼しました。加算がある指定なので、違うときは取り消して依頼し直してください: ${mark.raw}`
+              : '';
+        }
+      }
       const finalSegments: NarrationSegment[] =
         filtered.kept.length > 0
           ? filtered.kept
@@ -609,14 +704,13 @@ export class AiDlEngine {
         return;
       }
 
+      if (markNotice) {
+        appendEvent(this.db, sessionId, 'host_notice', { aiTurnId, message: markNotice }, loaded.session.host_player_id);
+      }
+
       // 3. 秘密漏れ検出（spec.md 6.5節）。ルール質問の回答はルール数値データだけに基づくため対象外
-      if (!opts.ruleQuestion && aiConfig.secretLeakCheck && loaded.secretTexts.length > 0) {
-        const publicTexts = [
-          loaded.publicHandout,
-          loaded.promptCtx.scenarioSummary,
-          loaded.promptCtx.title,
-        ];
-        const matchedTerms = detectSecretLeak(finalSegments, loaded.secretTexts, publicTexts);
+      if (!opts.ruleQuestion) {
+        const matchedTerms = findLeak(finalSegments);
         if (matchedTerms.length > 0) {
           appendEvent(
             this.db,
@@ -635,11 +729,17 @@ export class AiDlEngine {
       }
 
       // 4. 公開イベント追記
-      appendEvent(this.db, sessionId, 'dl_narration', {
-        aiTurnId,
-        segments: finalSegments,
-        ...(opts.ruleQuestion ? { isRuleAnswer: true } : {}),
-      });
+      this.onNarration(
+        appendEvent(this.db, sessionId, 'dl_narration', {
+          aiTurnId,
+          segments: finalSegments,
+          ...(opts.ruleQuestion ? { isRuleAnswer: true } : {}),
+        }),
+      );
+
+      for (const decision of requests) {
+        this.emitCheckEventsFromGate(loaded.session, decision, loaded.members, loaded.customSkills, aiTurnId);
+      }
 
       // 5. 閾値超過時の自動記憶要約（spec.md 6.4節）
       if (shouldSummarizeMemory(this.db, sessionId, dlPreset.contextLength, aiConfig.summaryThresholdRatio)) {

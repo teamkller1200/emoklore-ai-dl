@@ -3,7 +3,7 @@ import type { SkillDef } from '../../rules/index.ts';
 import { requestChatCompletion, type ChatMessage } from './client.ts';
 import { parseJsonRelaxed } from './parser.ts';
 import type { LlmRuntimeConfig } from './presets.ts';
-import { buildGateMessages, type PromptContext } from './prompt.ts';
+import { buildGateMessages, buildSceneMessages, type PromptContext } from './prompt.ts';
 
 export interface GatePcInfo {
   playerId: string;
@@ -55,12 +55,11 @@ function normalizeName(s: string): string {
 function findPc(name: string, pcs: readonly GatePcInfo[]): GatePcInfo | undefined {
   const cleaned = normalizeName(name);
   if (!cleaned) return undefined;
-  return pcs.find((pc) => {
-    const full = normalizeName(pc.characterName);
-    if (full === cleaned) return true;
-    const parts = pc.characterName.split(/[\s　]+/).map(normalizeName);
-    return parts.some((p) => p.length >= 2 && p === cleaned);
-  });
+  const full = pcs.find((pc) => normalizeName(pc.characterName) === cleaned);
+  if (full) return full;
+  // 姓か名だけの答えは、当てはまるPCが1人のときだけ受け付ける（同じ姓のPCを取り違えない）
+  const partial = pcs.filter((pc) => pc.characterName.split(/[\s　]+/).map(normalizeName).includes(cleaned));
+  return partial.length === 1 ? partial[0] : undefined;
 }
 
 function findSkillDef(
@@ -224,19 +223,63 @@ export function validateGateDecision(
   return { ok: false, error: `未知の check 種別です: ${String(check)}` };
 }
 
+// gateの {"move":{"pcs":[PC名],"to":場面名,"after_check":真偽}} か、場面確認の {"scenes":{PC名:場面名}} から、キャラクターIDと場面の組を読む。
+// 存在しないPCと一覧にない場面名は無視する。場面が変わらないだけで済むため、再リクエストはしない
+export function parseMoves(
+  raw: unknown,
+  scenes: readonly { name: string }[],
+  pcs: readonly GatePcInfo[],
+): Map<string, string> {
+  const result = new Map<string, string>();
+  const obj = raw as { check?: unknown; scenes?: unknown; move?: { pcs?: unknown; to?: unknown; after_check?: unknown } | null } | null;
+  const move = obj?.move;
+  // 判定に成功しないと入れない場所へは、判定のあとの場面確認で移す
+  if (move?.after_check === true && obj?.check !== 'none') return result;
+  const pairs: Array<[unknown, unknown]> = Array.isArray(move?.pcs)
+    ? move.pcs.map((name) => [name, move.to])
+    : obj?.scenes && typeof obj.scenes === 'object'
+      ? Object.entries(obj.scenes)
+      : [];
+  for (const [pcName, value] of pairs) {
+    if (typeof pcName !== 'string') continue;
+    const pc = findPc(pcName, pcs);
+    const scene = typeof value === 'string' ? value.normalize('NFC').trim() : '';
+    if (pc && scenes.some((s) => s.name === scene)) result.set(pc.characterId, scene);
+  }
+  return result;
+}
+
+function pcsOf(ctx: PromptContext): GatePcInfo[] {
+  return ctx.members.flatMap((m) =>
+    m.character ? [{ playerId: m.playerId, characterId: m.character.id, characterName: m.character.name }] : [],
+  );
+}
+
+// 0.7では同じ発言でも答えが揺れ、必要な判定を見落とすことがある。空欄なら送らない（spec.md 2.1.1節）
+const withoutRandomness = (config: LlmRuntimeConfig): LlmRuntimeConfig =>
+  config.sampling.temperature === undefined ? config : { ...config, sampling: { ...config.sampling, temperature: 0 } };
+
+export async function runSceneCheck(config: LlmRuntimeConfig, promptCtx: PromptContext): Promise<Map<string, string>> {
+  try {
+    const res = await requestChatCompletion(withoutRandomness(config), {
+      messages: buildSceneMessages(promptCtx),
+      maxTokens: 300,
+      timeoutMs: 30_000,
+    });
+    return parseMoves(parseJsonRelaxed(res.content), promptCtx.scenes, pcsOf(promptCtx));
+  } catch {
+    // 場面が変わらないだけなので描写へ進む。接続の失敗は続く描写のリクエストで通知される
+    return new Map();
+  }
+}
+
 export async function runGate(
   config: LlmRuntimeConfig,
   promptCtx: PromptContext,
   target?: string,
-): Promise<{ decision: ValidatedGateDecision; fallbackWarning?: string; attempts: number }> {
+): Promise<{ decision: ValidatedGateDecision; moves: Map<string, string>; fallbackWarning?: string; attempts: number }> {
   const validationCtx: GateValidationContext = {
-    pcs: promptCtx.members
-      .filter((m) => m.character !== null)
-      .map((m) => ({
-        playerId: m.playerId,
-        characterId: m.character!.id,
-        characterName: m.character!.name,
-      })),
+    pcs: pcsOf(promptCtx),
     npcs: promptCtx.npcs.map((n) => ({ id: n.id, name: n.name })),
     customSkills: promptCtx.customSkills,
   };
@@ -257,7 +300,7 @@ export async function runGate(
             },
           ];
     try {
-      const res = await requestChatCompletion(config, {
+      const res = await requestChatCompletion(withoutRandomness(config), {
         messages,
         maxTokens: 300,
         timeoutMs: 30_000,
@@ -265,7 +308,7 @@ export async function runGate(
       const parsed = parseJsonRelaxed(res.content);
       const validated = validateGateDecision(parsed, validationCtx);
       if (validated.ok) {
-        return { decision: validated.decision, attempts: attempt };
+        return { decision: validated.decision, moves: parseMoves(parsed, promptCtx.scenes, validationCtx.pcs), attempts: attempt };
       }
       lastError = validated.error;
     } catch (err) {
@@ -275,6 +318,7 @@ export async function runGate(
 
   return {
     decision: { check: 'none' },
+    moves: new Map(),
     fallbackWarning: `判定の要否確認（gate）が2回続けて失敗したため、判定なしで描写へ進みました（理由: ${lastError}）`,
     attempts: 2,
   };

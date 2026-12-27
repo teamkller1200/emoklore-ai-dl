@@ -9,7 +9,9 @@ export interface ScenarioCatalogNpc {
   name: string;
   initial: string;
   note?: string;
+  voice?: string; // 声の説明。読み上げの声を作るときに使う
   avatarUrl?: string;
+  expressions?: Record<string, string>;
 }
 
 export interface ScenarioCatalogMystery {
@@ -27,6 +29,14 @@ export interface ScenarioCatalogScene {
 
 // 場面名は背景画像のファイル名にもなるので、Windowsで使えない文字を禁じる
 export const SCENE_NAME_FORBIDDEN = /[\\/:*?"<>|]/g;
+
+// 場面一覧のないシナリオでは、背景画像のファイル名を場面一覧として使う
+export function scenesOfRow(row: { scenes_json: string; backgrounds_json: string }): ScenarioCatalogScene[] {
+  const listed = JSON.parse(row.scenes_json || '[]') as ScenarioCatalogScene[];
+  return listed.length > 0
+    ? listed
+    : Object.keys(JSON.parse(row.backgrounds_json || '{}') as Record<string, string>).map((name) => ({ name }));
+}
 
 export interface ScenarioCatalogEntry {
   schemaVersion: 1;
@@ -112,7 +122,8 @@ export function validateScenarioCatalog(
       if (!npcId) errors.push(`npcs[${i}].id が空です`);
       if (!name) errors.push(`npcs[${i}].name が空です`);
       const note = asText(item.note);
-      npcs.push({ id: npcId, name, initial, ...(note ? { note } : {}) });
+      const voice = asText(item.voice);
+      npcs.push({ id: npcId, name, initial, ...(note ? { note } : {}), ...(voice ? { voice } : {}) });
     });
   }
 
@@ -234,7 +245,7 @@ export function loadScenarioCatalog(
   return entries.sort((a, b) => a.title.localeCompare(b.title, 'ja'));
 }
 
-// scenarios/<id>/npc/<NPC名>.png と bg/<場面名>.png をuploadsへ複製する。元のファイル名は場面名のネタバレになるためURLに出さない
+// scenarios/<id>/npc/<NPC名>.png（表情差分は <NPC名>_喜.png など）と bg/<場面名>.png をuploadsへ複製する。元のファイル名は場面名のネタバレになるためURLに出さない
 export function importScenarioImages(
   catalogDir: string,
   entry: ScenarioCatalogEntry,
@@ -258,11 +269,18 @@ export function importScenarioImages(
     return urls;
   };
   const nameOf = (npc: ScenarioCatalogNpc): string => npc.name.normalize('NFC');
-  const avatars = importDir('npc', (name) => entry.npcs.some((n) => nameOf(n) === name || n.id === name));
+  const isNpc = (name: string): boolean => entry.npcs.some((n) => nameOf(n) === name || n.id === name);
+  const avatars = importDir('npc', (name) => isNpc(name) || isNpc(name.replace(/_[喜怒哀驚]$/, '')));
   return {
     npcs: entry.npcs.map((n) => {
-      const avatarUrl = avatars[nameOf(n)] ?? avatars[n.id];
-      return avatarUrl ? { ...n, avatarUrl } : n;
+      const urlOf = (suffix: string): string | undefined => avatars[nameOf(n) + suffix] ?? avatars[n.id + suffix];
+      const avatarUrl = urlOf('');
+      const expressions = Object.fromEntries(['喜', '怒', '哀', '驚'].flatMap((e) => (urlOf(`_${e}`) ? [[e, urlOf(`_${e}`)!]] : [])));
+      return {
+        ...n,
+        ...(avatarUrl ? { avatarUrl } : {}),
+        ...(Object.keys(expressions).length > 0 ? { expressions } : {}),
+      };
     }),
     backgrounds: importDir('bg', (name) => entry.scenes.length === 0 || entry.scenes.some((s) => s.name === name)),
   };

@@ -8,7 +8,7 @@
 
 - 仕様: [spec.md](spec.md)。判断に迷ったら、まずここを読む
 - 進み具合と次の作業: [ROADMAP.md](ROADMAP.md)。作業を終えたら、該当する行の状態（✅ / 🔶 / ⬜）を更新する
-- いまはフェーズ0（LLMとTTSの検証）の途中。アプリ本体のコードはまだない
+- アプリ本体は `src/` にある（`server` がサーバーとAI-DL、`client` が画面、`rules` がルールエンジン）。変更したら `npm test`、`npm run typecheck`、`npm run build` を通す
 
 ## ファイル構成
 
@@ -16,7 +16,7 @@
 | --- | --- |
 | `spec.md` | 仕様書（日本語） |
 | `ROADMAP.md` | 完成までの作業と状態 |
-| `AI.bat` | ホストが使っているStrataの起動コマンド。実際のモデルファイルと設定はここが基準 |
+| `AI.bat` | ホストが使っているStrataと、読み上げサーバー（irodori-cpu）の起動コマンド。実際のモデルファイルと設定はここが基準 |
 | `phase0/` | フェーズ0の検証スクリプト。使い方は [phase0/README.md](phase0/README.md) |
 | `phase0/lib.mjs` | 接続先、サンプリング設定、ストリーミングの読み取りなどの共通処理 |
 | `phase0/llm-test.mjs` | DLとしての振る舞いを判定するテスト（ツール方式とgate方式） |
@@ -32,15 +32,15 @@ gitで管理している（ブランチは `master`、リモートは GitHub の
 
 - Windows 11、Ryzen 7 5700X（8コア）、RAM 64 GB、VRAM 10 GB
 - Node.js 26。phase0のスクリプトは外部ライブラリを使わない（`.mjs`、組み込みの `fetch`）。依存を足さない
-- LLM: Strata + Qwen4-35B-A3B GSQ-RCO IQ3_XXS（abliteration版）。`http://127.0.0.1:8080/v1`、OpenAI互換API。起動は `AI.bat`
-- TTS: irodori-cpu 0.2.0 をWSL2（Arch Linux、2 vCPU、メモリ4 GB）で動かす。`http://127.0.0.1:8081/v1`。インストールとモデルの取得は済んでいる。起動コマンドは [phase0/README.md](phase0/README.md) の2節
-- 接続先は環境変数 `LLM_URL`、`TTS_URL` で変えられる。`PRESENCE_PENALTY`（既定0）、`RUNS`（既定3）、`TTS_MODEL` も使える
+- LLM: Strata + Qwen4-35B-A3B GSQ-RCO IQ3_XXS（abliteration版）。`http://127.0.0.1:47831/v1`、OpenAI互換API。起動は `AI.bat`
+- TTS: irodori-cpu 0.2.0 をWSL2（Arch Linux、2 vCPU、メモリ4 GB）で動かす。`http://127.0.0.1:8081/v1`。インストールとモデルの取得は済んでいる。`AI.bat` でStrataと一緒に起動される。単独の起動コマンドは [phase0/README.md](phase0/README.md) の2節
+- phase0の接続先は環境変数 `LLM_URL`、`TTS_URL` で変えられる。`TTS_URL` はアプリの読み上げの既定の接続先にもなる（設定画面で保存した値が優先される）。`PRESENCE_PENALTY`（既定0）、`RUNS`（既定3）、`TTS_MODEL` も使える
 
 StrataとWSL2はユーザーが起動して使っているもの。エージェントが止めたり、再起動したり、設定（`.wslconfig` など）を変えたりしない。必要なときはユーザーに頼む。irodori-cpuのサーバーは、検証のためにエージェントが起動してよい。その場合は、終わったら自分で起動したプロセスだけを止める。モデルのダウンロード（数十GB）も、ユーザーの了承を得てから行う。
 
 ## 検証の進め方
 
-1. 実機が動いているかを確かめる: `curl -s http://127.0.0.1:8080/health`
+1. 実機が動いているかを確かめる: `curl -s http://127.0.0.1:47831/health`
 2. スクリプトを変えたら、先に偽サーバーで動くかを確かめる
    - `node phase0/mock-server.mjs` を起動してから、`LLM_URL=http://127.0.0.1:18080/v1 RUNS=1 node llm-test.mjs` を実行する
    - `MOCK_BAD=1` を付けて偽サーバーを起動すると、わざと間違えた応答を返す。判定がNGを出せるかの確認に使う
@@ -55,10 +55,11 @@ StrataとWSL2はユーザーが起動して使っているもの。エージェ�
 詳しくは spec.md 2.1節と6.6節にある。
 
 - 判定の依頼をツール呼び出しで描写と同時に求めると、安定しない（3/12）。判定の要否は別リクエスト（gate）で答えさせる（18/18）
-- `presence_penalty` は0.0にする。1.5だと誤字や英単語が混ざる
+- `presence_penalty` は0.0にする。1.5だと誤字や英単語が混ざる。`top_p` は0.5にする。0.8より英単語や中国語の混入が約半分に減る
+- gateと場面の確認だけ、`temperature` を0にする。0.7だと必要な判定を見落とすことがある
 - `reasoning_effort: "none"` でも、判断が難しい場面では英語の思考が本文に出ることがある
 - プロンプトで禁じても、LLMはPCのセリフを書くことがある。アプリ側でPCを話者にした区切りを捨てる方針
-- NPCの声は、Voice captionとseedだけでは揃わない。`irodori-cpu voice` で作った声ファイルを `--add-voice` で登録して使う（spec.md 2.2節）
+- NPCの声は、Voice captionとseedだけでは揃わない。アプリでは、最初に作った音声を見本として保存し、毎回 `original_audio` で渡す（spec.md 2.2節）
 
 ## 権利についての決まり（必ず守る）
 

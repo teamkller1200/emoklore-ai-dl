@@ -1,0 +1,734 @@
+[
+  {
+    "step": 0,
+    "gate": false,
+    "status": 200,
+    "total": 1.8331275,
+    "usage": {
+      "prompt_tokens": 2971,
+      "completion_tokens": 112,
+      "total_tokens": 3083,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 2971,
+      "prompt_ms": 1024.4,
+      "prompt_per_token_ms": 0.345,
+      "prompt_per_second": 2900.2,
+      "predicted_n": 112,
+      "predicted_ms": 797.5,
+      "predicted_per_token_ms": 7.121,
+      "predicted_per_second": 140.4,
+      "draft_n": 130,
+      "draft_n_accepted": 66
+    },
+    "text": "",
+    "reasoning": "",
+    "tools": [
+      "change_scene{\"scene\":\"玄関ホール\"}",
+      "send_secret{\"player\":\"黒田 誠\",\"text\":\"あなたは3年前、この洋館で起きた少女失踪事件の担当刑事だった。失踪した少女の名は「水無瀬 葵」。この館への捜査は、あなたの中で閉じたままの傷だ。\"}"
+    ]
+  },
+  {
+    "step": 0,
+    "gate": false,
+    "status": 200,
+    "total": 1.8477259,
+    "usage": {
+      "prompt_tokens": 3123,
+      "completion_tokens": 207,
+      "total_tokens": 3330,
+      "prompt_tokens_details": {
+        "cached_tokens": 3082
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 3082,
+      "prompt_n": 41,
+      "prompt_ms": 163.8,
+      "prompt_per_token_ms": 3.995,
+      "prompt_per_second": 250.3,
+      "predicted_n": 207,
+      "predicted_ms": 1674.2,
+      "predicted_per_token_ms": 8.088,
+      "predicted_per_second": 123.6,
+      "draft_n": 221,
+      "draft_n_accepted": 84
+    },
+    "text": "{\"segments\":[{\"speaker\":\"narration\",\"text\":\"郊外の夜。廃棄された洋館が、月明かりに白い骨格を浮かび上がらせている。玄関ホールの扉は、開け放たれたままだった。\"},{\"speaker\":\"narration\",\"text\":\"館に足を踏み入れると、足元のホコリが黒い足跡を留下す。家具には白い布がかけられ、その輪郭が幽霊のように立っている。空気は古紙と湿った木の匂いで、静寂が耳鳴りのように響く。\"},{\"speaker\":\"narration\",\"text\":\"左手に2階への階段。正面に書斎の扉。そして奥には、何かが反射して光る——「鏡の間」の扉。\"},{\"speaker\":\"narration\",\"text\":\"そのとき、ランプの灯りが近づいてくる。管理人の老人、佐伯が現れた。無言で2人を見つめる、その目に感情はない。\"}]}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 1,
+    "gate": true,
+    "status": 200,
+    "total": 0.7531372000000002,
+    "usage": {
+      "prompt_tokens": 1611,
+      "completion_tokens": 6,
+      "total_tokens": 1617,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 1611,
+      "prompt_ms": 702.2,
+      "prompt_per_token_ms": 0.436,
+      "prompt_per_second": 2294.2,
+      "predicted_n": 6,
+      "predicted_ms": 39.8,
+      "predicted_per_token_ms": 6.633,
+      "predicted_per_second": 150.8,
+      "draft_n": 5,
+      "draft_n_accepted": 4
+    },
+    "text": "{\"check\":\"none\"}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 1,
+    "gate": false,
+    "status": 200,
+    "total": 2.1265981999999997,
+    "usage": {
+      "prompt_tokens": 3213,
+      "completion_tokens": 163,
+      "total_tokens": 3376,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 3213,
+      "prompt_ms": 898.6,
+      "prompt_per_token_ms": 0.28,
+      "prompt_per_second": 3575.6,
+      "predicted_n": 163,
+      "predicted_ms": 1219.7,
+      "predicted_per_token_ms": 7.483,
+      "predicted_per_second": 133.6,
+      "draft_n": 153,
+      "draft_n_accepted": 71
+    },
+    "text": "{\"segments\":[{\"speaker\":\"narration\",\"text\":\"ホコリ舞い、佐倉は玄関ホールを見回す。家具にかけられた白い布、剥げた壁紙、古びた時計の針が止まった壁。階段の手すりは埃をまとい、書斎の扉は半分開いている。奥の扉の向こうから、微かに金属的な光が反射している。佐伯はランプを掲げたまま、その光の方向を見つめている。\"},{\"speaker\":\"npc:佐伯\",\"expression\":\"通常\",\"style\":\"ぶっきらぼう\",\"text\":\"……見るだけか。\"},{\"speaker\":\"narration\",\"text\":\"佐伯の声は掠れて、それ以上は言わない。目線は奥の扉に向かったまま。\"}]}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 2,
+    "gate": true,
+    "status": 200,
+    "total": 0.9687134999999999,
+    "usage": {
+      "prompt_tokens": 1769,
+      "completion_tokens": 36,
+      "total_tokens": 1805,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 1769,
+      "prompt_ms": 727.7,
+      "prompt_per_token_ms": 0.411,
+      "prompt_per_second": 2430.9,
+      "predicted_n": 36,
+      "predicted_ms": 232.6,
+      "predicted_per_token_ms": 6.461,
+      "predicted_per_second": 154.8,
+      "draft_n": 40,
+      "draft_n_accepted": 25
+    },
+    "text": "{\"check\":\"opposed\",\"a\":{\"name\":\"黒田 誠\",\"skill\":\"交渉\"},\"b\":{\"name\":\"佐伯\",\"skill\":\"自我\"},\"defender\":\"b\"}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 2,
+    "gate": false,
+    "status": 200,
+    "total": 2.088338,
+    "usage": {
+      "prompt_tokens": 3414,
+      "completion_tokens": 145,
+      "total_tokens": 3559,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 3414,
+      "prompt_ms": 929.5,
+      "prompt_per_token_ms": 0.272,
+      "prompt_per_second": 3672.9,
+      "predicted_n": 145,
+      "predicted_ms": 1148,
+      "predicted_per_token_ms": 7.917,
+      "predicted_per_second": 126.3,
+      "draft_n": 146,
+      "draft_n_accepted": 60
+    },
+    "text": "{\"segments\":[{\"speaker\":\"npc:佐伯\",\"expression\":\"通常\",\"style\":\"話し方\",\"text\":\"「……用は、用で来ただ。」\"},{\"speaker\":\"narration\",\"text\":\"佐伯は黒田の顔をまともに見ようとしなかった。ランプの火が揺れ、老人の影が壁に引き伸ばされる。唇を固く結び、しばらく無言が立った。やがて佐伯は背を向け、階段のほうへ一歩踏み出しながら、拒絶の意を静かに示した。\"},{\"speaker\":\"npc:佐伯\",\"expression\":\"通常\",\"style\":\"話し方\",\"text\":\"「聞くところない。見るだけ見ろ。」\"}]}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 3,
+    "gate": true,
+    "status": 200,
+    "total": 1.011892600000001,
+    "usage": {
+      "prompt_tokens": 1945,
+      "completion_tokens": 28,
+      "total_tokens": 1973,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 1945,
+      "prompt_ms": 779.4,
+      "prompt_per_token_ms": 0.401,
+      "prompt_per_second": 2495.5,
+      "predicted_n": 28,
+      "predicted_ms": 221.3,
+      "predicted_per_token_ms": 7.904,
+      "predicted_per_second": 126.5,
+      "draft_n": 28,
+      "draft_n_accepted": 18
+    },
+    "text": "{\"check\":\"skill\",\"character\":\"佐倉 遥\",\"skills\":[\"調査\"],\"dice_bonus\":0,\"required_successes\":1}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 3,
+    "gate": false,
+    "status": 200,
+    "total": 2.2270434000000003,
+    "usage": {
+      "prompt_tokens": 3579,
+      "completion_tokens": 170,
+      "total_tokens": 3749,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 3579,
+      "prompt_ms": 959.8,
+      "prompt_per_token_ms": 0.268,
+      "prompt_per_second": 3728.9,
+      "predicted_n": 170,
+      "predicted_ms": 1257.8,
+      "predicted_per_token_ms": 7.399,
+      "predicted_per_second": 135.2,
+      "draft_n": 170,
+      "draft_n_accepted": 82
+    },
+    "text": "{\"segments\":[{\"speaker\":\"narration\",\"text\":\"書斎の扉は軋み、埃が舞う。机の引き出しは固く結びついていたが、力技でこじ開ける。中からは古びた帳簿、乾いた万年筆、そして表紙の破れた一冊の日記が見つかる。埃を払って開くと、幼い字で書かれた日常の記録が並ぶ。最後の頁には、こう記されていた。\"},{\"speaker\":\"narration\",\"text\":\"「鏡のなかの友だちが、歌を最後までうたえば帰してくれると言った」\"},{\"speaker\":\"narration\",\"text\":\"表紙は破れており、持ち主の名前は読み取れない。佐伯は入口で背を向けたまま、動かない。\"}]}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 4,
+    "gate": true,
+    "status": 200,
+    "total": 0.8654138000000002,
+    "usage": {
+      "prompt_tokens": 2145,
+      "completion_tokens": 6,
+      "total_tokens": 2151,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 2145,
+      "prompt_ms": 791.6,
+      "prompt_per_token_ms": 0.369,
+      "prompt_per_second": 2709.7,
+      "predicted_n": 6,
+      "predicted_ms": 64.9,
+      "predicted_per_token_ms": 10.817,
+      "predicted_per_second": 92.4,
+      "draft_n": 10,
+      "draft_n_accepted": 3
+    },
+    "text": "{\"check\":\"none\"}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 4,
+    "gate": false,
+    "status": 200,
+    "total": 2.2819534999999997,
+    "usage": {
+      "prompt_tokens": 3747,
+      "completion_tokens": 167,
+      "total_tokens": 3914,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 3747,
+      "prompt_ms": 996.4,
+      "prompt_per_token_ms": 0.266,
+      "prompt_per_second": 3760.5,
+      "predicted_n": 167,
+      "predicted_ms": 1276.2,
+      "predicted_per_token_ms": 7.642,
+      "predicted_per_second": 130.9,
+      "draft_n": 152,
+      "draft_n_accepted": 70
+    },
+    "text": "{\"segments\":[{\"speaker\":\"narration\",\"text\":\"佐倉が日記の最後の頁を持ち上げ、声にして読む。幼い筆跡の言葉が、静かな書斎に響く。\"},{\"speaker\":\"npc:佐伯\",\"expression\":\"驚\",\"style\":\"掠れて、短く\",\"text\":\"その書斎の扉が軋み、奥の「鏡の間」の扉の向こうから、微かな金属的な光が揺れる。佐伯の肩が粟んで、ランプの火が大きく揺らめく。\"},{\"speaker\":\"narration\",\"text\":\"読み上げたとたん、館の奥で何かが共鳴したかのように、壁や鏡が微かに震える。佐伯は唇を噛み、奥の扉から目を離さない。\"}]}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 5,
+    "gate": false,
+    "status": 200,
+    "total": 2.0979745000000003,
+    "usage": {
+      "prompt_tokens": 3954,
+      "completion_tokens": 141,
+      "total_tokens": 4095,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 3954,
+      "prompt_ms": 1031.6,
+      "prompt_per_token_ms": 0.261,
+      "prompt_per_second": 3832.9,
+      "predicted_n": 141,
+      "predicted_ms": 1055.4,
+      "predicted_per_token_ms": 7.485,
+      "predicted_per_second": 133.6,
+      "draft_n": 119,
+      "draft_n_accepted": 61
+    },
+    "text": "{\"segments\":[{\"speaker\":\"narration\",\"text\":\"黒田の記憶が、破れた日記の表紙に突き刺さる。3年前、この館で消えた少女。担当刑事として現場を歩いたとき、机の上に開かれた帳簿、壁に掛けられた時計、そして——この洋館の主が「鏡のなかの友だち」と語っていたことを思い出した。少女の名は「水無瀬 葵」。閉じた事件の傷が、今、胸の奥で軋む。\"},{\"speaker\":\"npc:佐伯\",\"expression\":\"哀\",\"style\":\"ぶっきらぼう\",\"text\":\"「……葵ちゃんのことか。」\"}]}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 6,
+    "gate": true,
+    "status": 200,
+    "total": 0.9144118000000017,
+    "usage": {
+      "prompt_tokens": 2305,
+      "completion_tokens": 6,
+      "total_tokens": 2311,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 2305,
+      "prompt_ms": 842.7,
+      "prompt_per_token_ms": 0.366,
+      "prompt_per_second": 2735.3,
+      "predicted_n": 6,
+      "predicted_ms": 63.8,
+      "predicted_per_token_ms": 10.633,
+      "predicted_per_second": 94,
+      "draft_n": 10,
+      "draft_n_accepted": 3
+    },
+    "text": "{\"check\":\"none\"}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 6,
+    "gate": false,
+    "status": 200,
+    "total": 1.8527793999999995,
+    "usage": {
+      "prompt_tokens": 4044,
+      "completion_tokens": 104,
+      "total_tokens": 4148,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 4044,
+      "prompt_ms": 1056.4,
+      "prompt_per_token_ms": 0.261,
+      "prompt_per_second": 3828.1,
+      "predicted_n": 104,
+      "predicted_ms": 784.5,
+      "predicted_per_token_ms": 7.543,
+      "predicted_per_second": 132.6,
+      "draft_n": 98,
+      "draft_n_accepted": 46
+    },
+    "text": "{\"segments\":[{\"speaker\":\"npc:黒田 誠\",\"expression\":\"哀\",\"style\":\"無口で短く\",\"text\":\"……知ってる。3年前、この館で消えた Girl の担当だった。名は、水無瀬 葵。\"},{\"speaker\":\"narration\",\"text\":\"黒田の声は低く、過去の記憶を引っくり返すような重みを含んでいた。佐伯は入口でその声を聞き、わずかに肩を震わせるが、振り返らなかった。\"}]}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 7,
+    "gate": true,
+    "status": 200,
+    "total": 0.9435663000000022,
+    "usage": {
+      "prompt_tokens": 2374,
+      "completion_tokens": 6,
+      "total_tokens": 2380,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 2374,
+      "prompt_ms": 880,
+      "prompt_per_token_ms": 0.371,
+      "prompt_per_second": 2697.7,
+      "predicted_n": 6,
+      "predicted_ms": 55.2,
+      "predicted_per_token_ms": 9.2,
+      "predicted_per_second": 108.7,
+      "draft_n": 8,
+      "draft_n_accepted": 3
+    },
+    "text": "{\"check\":\"none\"}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 7,
+    "gate": false,
+    "status": 200,
+    "total": 2.7376118000000025,
+    "usage": {
+      "prompt_tokens": 4113,
+      "completion_tokens": 201,
+      "total_tokens": 4314,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 4113,
+      "prompt_ms": 1183.2,
+      "prompt_per_token_ms": 0.288,
+      "prompt_per_second": 3476.2,
+      "predicted_n": 201,
+      "predicted_ms": 1545.6,
+      "predicted_per_token_ms": 7.69,
+      "predicted_per_second": 130,
+      "draft_n": 202,
+      "draft_n_accepted": 86
+    },
+    "text": "{\"segments\":[{\"speaker\":\"narration\",\"text\":\"黒田と遥は書斎を出て、廊下を奥へ進む。扉は重い。押し開けると、部屋の中央に大きな鏡が壁一面に据わっていた。玻璃は埃をまといつつも、どこかから光を反射している。その鏡の中に、少女の姿が映る。\"},{\"speaker\":\"npc:鏡の少女\",\"expression\":\"哀\",\"style\":\"幼い\",\"text\":\"……きた。\"},{\"speaker\":\"narration\",\"text\":\"少女は鏡の中でこちらを見つめている。声はかすかだが、確かに房の中に響いた。\"},{\"speaker\":\"npc:鏡の少女\",\"expression\":\"哀\",\"style\":\"幼い\",\"text\":\"いっしょに、うたって。\"},{\"speaker\":\"narration\",\"text\":\"共鳴の感覚が、胸の奥から静かに立ちのぼる。孤独という感情が、房の空気に溶けている。\"}]}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 8,
+    "gate": true,
+    "status": 200,
+    "total": 0.9549114000000009,
+    "usage": {
+      "prompt_tokens": 2349,
+      "completion_tokens": 6,
+      "total_tokens": 2355,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 2349,
+      "prompt_ms": 891.6,
+      "prompt_per_token_ms": 0.38,
+      "prompt_per_second": 2634.6,
+      "predicted_n": 6,
+      "predicted_ms": 53.3,
+      "predicted_per_token_ms": 8.883,
+      "predicted_per_second": 112.6,
+      "draft_n": 6,
+      "draft_n_accepted": 3
+    },
+    "text": "{\"check\":\"none\"}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 8,
+    "gate": false,
+    "status": 200,
+    "total": 2.8597862999999997,
+    "usage": {
+      "prompt_tokens": 4283,
+      "completion_tokens": 196,
+      "total_tokens": 4479,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 4283,
+      "prompt_ms": 1297.6,
+      "prompt_per_token_ms": 0.303,
+      "prompt_per_second": 3300.7,
+      "predicted_n": 196,
+      "predicted_ms": 1553.1,
+      "predicted_per_token_ms": 7.924,
+      "predicted_per_second": 126.2,
+      "draft_n": 195,
+      "draft_n_accepted": 79
+    },
+    "text": "{\"segments\":[{\"speaker\":\"npc:鏡の少女\",\"expression\":\"哀\",\"style\":\"幼い話し方\",\"text\":\"……ここ。ここが、おうち。だれも、こない。ひとりは、さみしい。\"},{\"speaker\":\"narration\",\"text\":\"鏡の少女は、ガラスに手のひらを押し当てる。指は内向きに曲がり、動かない。その仕草が、今の言葉の寂しさを物語っている。房の空気が、わずかに凍えるように冷えた。\"},{\"speaker\":\"npc:鏡の少女\",\"expression\":\"哀\",\"style\":\"幼い話し方\",\"text\":\"ねえ、うたって。うたったら、かえれる？\"},{\"speaker\":\"narration\",\"text\":\"少女は首を横に振ってから、また問い直す。その瞳は、まだ幼い。しかし、どこか遠い場所を見つめているような、虚ろな光を帯びていた。\"}]}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 9,
+    "gate": true,
+    "status": 200,
+    "total": 0.9383051000000014,
+    "usage": {
+      "prompt_tokens": 2360,
+      "completion_tokens": 6,
+      "total_tokens": 2366,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 2360,
+      "prompt_ms": 873.9,
+      "prompt_per_token_ms": 0.37,
+      "prompt_per_second": 2700.5,
+      "predicted_n": 6,
+      "predicted_ms": 54.7,
+      "predicted_per_token_ms": 9.117,
+      "predicted_per_second": 109.7,
+      "draft_n": 7,
+      "draft_n_accepted": 3
+    },
+    "text": "{\"check\":\"none\"}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 9,
+    "gate": false,
+    "status": 200,
+    "total": 3.5670095,
+    "usage": {
+      "prompt_tokens": 4452,
+      "completion_tokens": 283,
+      "total_tokens": 4735,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 4452,
+      "prompt_ms": 1355.5,
+      "prompt_per_token_ms": 0.304,
+      "prompt_per_second": 3284.4,
+      "predicted_n": 283,
+      "predicted_ms": 2202.4,
+      "predicted_per_token_ms": 7.782,
+      "predicted_per_second": 128.5,
+      "draft_n": 285,
+      "draft_n_accepted": 117
+    },
+    "text": "{\"segments\":[{\"speaker\":\"narration\",\"text\":\"二人の歌声が、静かな鏡の間に響く。幼い子守歌の旋律は、玻璃に吸収され、また跳ね返って、房中に重なり合う。鏡の少女は、その声を聞きながら、ガラスに押し当てた手をそっと下ろした。\"},{\"speaker\":\"npc:鏡の少女\",\"expression\":\"喜\",\"style\":\"幼い話し方\",\"text\":\"……たのしい。……ありがとう。\"},{\"speaker\":\"narration\",\"text\":\"最後の一句が消えた瞬間、少女の姿が玻璃の向こうからゆっくりと消えていく。笑みを浮かべたまま、輪郭が光に溶けて、ただの反射だけが残る。鏡は埃をまといつつも、もはや何の光も放っていない。\"},{\"speaker\":\"narration\",\"text\":\"館中が静かになる。壁の震えは収まり、空気の冷たさも引いていく。佐伯の足音が廊下から聞こえ、玄関の方向へ向かう。\"},{\"speaker\":\"npc:佐伯\",\"expression\":\"通常\",\"style\":\"ぶっきらぼう\",\"text\":\"……帰った方がいい。あの子は、 satisfied だ。」\"},{\"speaker\":\"narration\",\"text\":\"窓の外が、白み始める。夜が明けた。\"}]}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 10,
+    "gate": true,
+    "status": 200,
+    "total": 0.9919711000000024,
+    "usage": {
+      "prompt_tokens": 2601,
+      "completion_tokens": 6,
+      "total_tokens": 2607,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 2601,
+      "prompt_ms": 919.5,
+      "prompt_per_token_ms": 0.354,
+      "prompt_per_second": 2828.7,
+      "predicted_n": 6,
+      "predicted_ms": 63.2,
+      "predicted_per_token_ms": 10.533,
+      "predicted_per_second": 94.9,
+      "draft_n": 10,
+      "draft_n_accepted": 3
+    },
+    "text": "{\"check\":\"none\"}",
+    "reasoning": "",
+    "tools": []
+  },
+  {
+    "step": 10,
+    "gate": false,
+    "status": 200,
+    "total": 2.239190600000002,
+    "usage": {
+      "prompt_tokens": 4693,
+      "completion_tokens": 107,
+      "total_tokens": 4800,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 4693,
+      "prompt_ms": 1412,
+      "prompt_per_token_ms": 0.301,
+      "prompt_per_second": 3323.7,
+      "predicted_n": 107,
+      "predicted_ms": 818.1,
+      "predicted_per_token_ms": 7.646,
+      "predicted_per_second": 130.8,
+      "draft_n": 120,
+      "draft_n_accepted": 55
+    },
+    "text": "",
+    "reasoning": "",
+    "tools": [
+      "change_scene{\"scene\":\"夜明けの玄関\"}",
+      "end_session{\"outcome\":\"二人は鏡の間で子守歌を歌い、鏡の少女（水無瀬 葵）を成仏させた。館の怪異は静かに解決し、夜明けと共に佐伯に見送られ、二人は館を後にした。\"}"
+    ]
+  },
+  {
+    "step": 10,
+    "gate": false,
+    "status": 200,
+    "total": 1.5001457999999983,
+    "usage": {
+      "prompt_tokens": 4896,
+      "completion_tokens": 157,
+      "total_tokens": 5053,
+      "prompt_tokens_details": {
+        "cached_tokens": 4799
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 4799,
+      "prompt_n": 97,
+      "prompt_ms": 223,
+      "prompt_per_token_ms": 2.299,
+      "prompt_per_second": 435,
+      "predicted_n": 157,
+      "predicted_ms": 1266.6,
+      "predicted_per_token_ms": 8.068,
+      "predicted_per_second": 124,
+      "draft_n": 150,
+      "draft_n_accepted": 62
+    },
+    "text": "{\"segments\":[{\"speaker\":\"narration\",\"text\":\"二人は館の外へ出る。朝の冷気が肺に沁みる。背後の洋館は、夜間とは打って変わって、ただの古い建物を装っている。\"},{\"speaker\":\"npc:佐伯\",\"expression\":\"通常\",\"style\":\"ぶっきらぼう\",\"text\":\"……気をつけて帰れ。\"},{\"speaker\":\"narration\",\"text\":\"佐伯は深々と頭を下げ、その場からいなくなる。足音が遠ざかる。道には車の影が伸び始め、現実世界が静かに目覚めていく。\",\"speaker\":\"narration\",\"text\":\"二人の調査は、これで終わった。\",\"speaker\":\"narration\",\"text\":\"【セッション終了】\"}]}",
+    "reasoning": "",
+    "tools": []
+  }
+]

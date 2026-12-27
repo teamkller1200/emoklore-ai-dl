@@ -112,7 +112,8 @@ export interface RebuiltSessionState {
   round: RoundView | null;
   revealedHandouts: RevealedHandoutView[];
   declarations: string[];
-  sceneTitle: string;
+  sceneTitle: string; // 最後に切り替わった場面。PCを持たない人の画面に使う
+  charScenes: Record<string, string>;
   activeSpeaker: string | null;
   stopped: boolean;
   lastSeq: number;
@@ -135,13 +136,34 @@ interface MemberCharacterRow {
   resonance_initial: number;
 }
 
+function npcNames(db: DatabaseSync, sessionId: string): string[] {
+  const row = db
+    .prepare('SELECT sc.npcs_json FROM sessions s JOIN scenarios sc ON sc.id = s.scenario_id WHERE s.id = ?')
+    .get(sessionId) as { npcs_json: string } | undefined;
+  return (JSON.parse(row?.npcs_json || '[]') as Array<{ name: string }>).map((n) => n.name);
+}
+
+// AI-DLは「鳴骸（なきがら）」を「鳴骸」と書くことがある。画像と声を名前で引くため、シナリオの表記にそろえる
+function withNpcNames(payload: Record<string, unknown>, names: readonly string[]): Record<string, unknown> {
+  if (!Array.isArray(payload.segments)) return payload;
+  const key = (name: string): string => name.normalize('NFKC').replace(/\(.*?\)|\s/g, '') || name;
+  const segments = (payload.segments as NarrationSegment[]).map((seg) => {
+    if (seg.speaker === 'narration') return seg;
+    const bare = seg.speaker.replace(/^npc:/i, '').trim();
+    const hits = names.includes(bare) ? [bare] : names.filter((n) => key(n) === key(bare));
+    return hits.length === 1 ? { ...seg, speaker: `npc:${hits[0]}` } : seg;
+  });
+  return { ...payload, segments };
+}
+
 export function appendEvent(
   db: DatabaseSync,
   sessionId: string,
   type: string,
-  payload: Record<string, unknown>,
+  rawPayload: Record<string, unknown>,
   visibleTo: string | null = null,
 ): SessionEventRecord {
+  const payload = withNpcNames(rawPayload, rawPayload.segments ? npcNames(db, sessionId) : []);
   const row = db
     .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM events WHERE session_id = ?')
     .get(sessionId) as { max_seq: number };
@@ -164,12 +186,13 @@ export function getActiveEvents(db: DatabaseSync, sessionId: string): SessionEve
        ORDER BY seq ASC`,
     )
     .all(sessionId) as unknown as RawEventRow[];
+  const names = npcNames(db, sessionId);
   return rows.map((r) => ({
     id: r.id,
     sessionId: r.session_id,
     seq: r.seq,
     type: r.type,
-    payload: JSON.parse(r.payload_json) as Record<string, unknown>,
+    payload: withNpcNames(JSON.parse(r.payload_json) as Record<string, unknown>, names),
     visibleTo: r.visible_to,
     createdAt: r.created_at,
   }));
@@ -399,6 +422,14 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
   let pendingApproval: PendingApproval | null = null;
   let round: RoundView | null = null;
   let sceneTitle = sessionRow.scene_title;
+  const charScenes: Record<string, string> = {};
+  // characterIds がなければ全PCが移動する
+  const moveTo = (title: unknown, characterIds?: unknown): void => {
+    if (typeof title !== 'string' || !title.trim()) return;
+    sceneTitle = title.trim();
+    for (const id of Array.isArray(characterIds) ? characterIds : Object.keys(charStates)) charScenes[String(id)] = sceneTitle;
+  };
+  moveTo(sessionRow.scene_title);
   let activeSpeaker: string | null = null;
   let stopped = false;
   let lastSeq = 0;
@@ -419,17 +450,13 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
       pendingEchoes.clear();
       if (round && currentTurnId(round.state) === null) round.state = advanceRound(round.state);
       stopped = false;
-      if (typeof p.sceneTitle === 'string' && p.sceneTitle.trim()) {
-        sceneTitle = p.sceneTitle.trim();
-      }
+      moveTo(p.sceneTitle);
       if (Array.isArray(p.segments) && p.segments.length > 0) {
         const lastSeg = p.segments[p.segments.length - 1] as NarrationSegment | undefined;
         activeSpeaker = lastSeg?.speaker ?? null;
       }
     } else if (ev.type === 'scene_changed') {
-      if (typeof p.sceneTitle === 'string' && p.sceneTitle.trim()) {
-        sceneTitle = p.sceneTitle.trim();
-      }
+      moveTo(p.sceneTitle, p.characterIds);
     } else if (ev.type === 'declarations_cleared') {
       declaredSet.clear();
     } else if (ev.type === 'stop_signal') {
@@ -633,6 +660,7 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
     revealedHandouts,
     declarations: [...declaredSet],
     sceneTitle,
+    charScenes,
     activeSpeaker,
     stopped,
     lastSeq,

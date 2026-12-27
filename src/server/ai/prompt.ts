@@ -13,6 +13,7 @@ import type {
   SkillDef,
 } from '../../rules/index.ts';
 import type { RoundView, SessionEventRecord } from '../events.ts';
+import type { ScenarioCatalogScene } from '../scenario-catalog.ts';
 import type { ChatMessage } from './client.ts';
 import { stripTtsTags } from './parser.ts';
 
@@ -55,12 +56,14 @@ export interface PromptMemory {
 export interface PromptContext {
   title: string;
   sceneTitle: string;
+  charScenes: Record<string, string>;
+  scenes: ScenarioCatalogScene[];
   quickstart: boolean;
   houseRules: string;
   scenarioSummary: string;
   scenarioBody: string;
   publicHandout: string;
-  secretHandouts: Array<{ playerName: string; characterName: string | null; text: string }>;
+  secretHandouts: Array<{ playerId: string; playerName: string; characterName: string | null; text: string }>;
   mysteries: PromptMystery[];
   npcs: PromptNpc[];
   customSkills: SkillDef[];
@@ -275,6 +278,14 @@ export function formatEventForPrompt(ev: SessionEventRecord): string | null {
   return null;
 }
 
+// 全員に見えるログ。playerId を渡すと、そのPLとDLの秘密のやり取りも含める
+export function visibleLogs(events: readonly SessionEventRecord[], playerId?: string): string[] {
+  return events
+    .filter((ev) => ev.visibleTo === null || ev.visibleTo === playerId)
+    .map(formatEventForPrompt)
+    .filter((l): l is string => Boolean(l));
+}
+
 export function formatRoundDirective(round: RoundView): string {
   const { participants } = round.state;
   const current = participants.find((p) => p.id === round.currentId);
@@ -288,33 +299,90 @@ export function formatRoundDirective(round: RoundView): string {
   ].join('');
 }
 
-export function buildGateMessages(ctx: PromptContext, target?: string): ChatMessage[] {
-  const pcNames = ctx.members.map((m) => m.character?.name).filter((n): n is string => Boolean(n));
-  const npcNames = ctx.npcs.map((n) => n.name);
-  // gate には秘匿ハンドアウトや秘密メッセージを渡さない（spec.md 6.6節）
-  const publicEvents = ctx.events.filter(
-    (ev) => ev.visibleTo === null && ev.type !== 'dl_secret' && ev.type !== 'dl_instruction',
+// PCが分かれているときだけ、PCごとの場面を並べる
+function pcScenes(ctx: PromptContext): { label: string; split: boolean } {
+  const list = ctx.members.flatMap((m) =>
+    m.character ? [{ name: m.character.name, scene: ctx.charScenes[m.character.id] ?? ctx.sceneTitle }] : [],
   );
-  const recentLogs = publicEvents
+  const split = new Set(list.map((x) => x.scene)).size > 1;
+  return { split, label: split ? list.map((x) => `${x.name}は「${x.scene}」`).join('、') : (list[0]?.scene ?? ctx.sceneTitle) };
+}
+
+// gate には秘匿ハンドアウトや秘密メッセージを渡さない（spec.md 6.6節）
+function recentPublicLogs(ctx: PromptContext): string[] {
+  return ctx.events
+    .filter((ev) => ev.visibleTo === null && ev.type !== 'dl_secret' && ev.type !== 'dl_instruction')
     .slice(-18)
     .map(formatEventForPrompt)
     .filter((l): l is string => Boolean(l));
+}
+
+function formatSceneList(scenes: readonly ScenarioCatalogScene[]): string {
+  return scenes.map((s) => `- ${s.name}${s.note ? `: ${s.note}` : ''}`).join('\n');
+}
+
+// 判定がすべて終わった直後に、判定の結果で移動できたPCの場面だけを確かめる
+export function buildSceneMessages(ctx: PromptContext): ChatMessage[] {
+  const pcNames = ctx.members.map((m) => m.character?.name).filter((n): n is string => Boolean(n));
+  return [
+    {
+      role: 'system',
+      content: `あなたは『エモクロアTRPG』の場面係です。描写は書きません。
+会話のログを読み、直前の【判定結果】を反映したあとに各PCがいる場面を、次のJSONオブジェクトだけで答えます。前後に説明やコードフェンスを付けません。
+
+{"scenes":{${pcNames.map((n) => `${JSON.stringify(n)}:"場面名"`).join(',')}}}
+
+決め方:
+- 現在の場面: ${pcScenes(ctx).label}
+- 別の場所へ移る行動を宣言し、そのための判定に成功したPCは移動先。失敗したPCは現在の場面のまま
+- 移動を宣言していないPCは現在の場面のまま。ただし、移動できたPCの宣言で一緒に移動するとされたPCは同じ移動先
+- 調べる、聞く、話すなど、その場でする行動では移動しない
+
+場面の一覧（この名前だけを使う）:
+${formatSceneList(ctx.scenes)}`,
+    },
+    {
+      role: 'user',
+      content: `${recentPublicLogs(ctx).join('\n')}\n\n各PCがいまいる場面のJSONオブジェクトだけを出力してください。`,
+    },
+  ];
+}
+
+export function buildGateMessages(ctx: PromptContext, target?: string): ChatMessage[] {
+  const pcNames = ctx.members.map((m) => m.character?.name).filter((n): n is string => Boolean(n));
+  const npcNames = ctx.npcs.map((n) => n.name);
+  const currentScene = pcScenes(ctx).label;
+  const recentLogs = recentPublicLogs(ctx);
 
   const scenarioExcerpt = formatScenarioBodyExcerpt(
     ctx.scenarioBody,
-    ctx.sceneTitle,
+    currentScene,
     recentLogs.slice(-4).join('\n'),
     3000,
   );
 
+  // 場面一覧のないシナリオでは、場面を答えさせない
+  const hasScenes = ctx.scenes.length > 0;
+  const sceneKey = hasScenes ? '"move":{"pcs":["移動するPC名"],"to":"場面名","after_check":false},' : '';
+  const sceneRule = hasScenes
+    ? `
+move の決め方（どの check でも必ず入れる）:
+- 行動を終えると別の場面にいるPCを pcs に並べ、移動先を to に入れる。「2人で」「一緒に」と名前を挙げられたPCも pcs に入れる
+- after_check は、判定に成功しないと移動先に入れないとき（鍵のかかった扉をこじ開ける、見張りの目を盗んで忍び込むなど）だけ true。入ったあとの行動に判定が要るだけなら false
+- だれも移動しなければ "move":null
+- to は次の一覧の名前から選ぶ
+${formatSceneList(ctx.scenes)}
+`
+    : '';
+
   const system = `あなたは『エモクロアTRPG』の判定係です。描写は書きません。
 会話の最後のPLの発言（PCを指定されたときは、そのPCの最後の行動宣言）について、判定が要るかを決め、次のいずれかのJSONオブジェクトだけを出力します。前後に説明やコードフェンスを付けません。
 
-{"check":"none"}
-{"check":"skill","character":"PC名","skills":["技能名","代わりのベース技能"],"dice_bonus":0,"required_successes":1}
-{"check":"opposed","a":{"name":"PCまたはNPC名","skill":"技能名"},"b":{"name":"PCまたはNPC名","skill":"技能名"},"defender":"b"}
-{"check":"resonance","targets":["PC名"],"strength":5,"increase":1,"emotion":"感情名"}
-{"check":"possession","target":"PC名","strength":5,"emotion":"感情名"}
+{${sceneKey}"check":"none"}
+{${sceneKey}"check":"skill","character":"PC名","skills":["技能名","代わりのベース技能"],"dice_bonus":0,"required_successes":1}
+{${sceneKey}"check":"opposed","a":{"name":"PCまたはNPC名","skill":"技能名"},"b":{"name":"PCまたはNPC名","skill":"技能名"},"defender":"b"}
+{${sceneKey}"check":"resonance","targets":["PC名"],"strength":5,"increase":1,"emotion":"感情名"}
+{${sceneKey}"check":"possession","target":"PC名","strength":5,"emotion":"感情名"}
 
 決め方:
 1. PLの行動でシナリオの場面に入り、その場面に共鳴判定が指定されていれば resonance。値はシナリオの指定どおり、targets はその場にいる共鳴者全員
@@ -322,7 +390,7 @@ export function buildGateMessages(ctx: PromptContext, target?: string): ChatMess
 3. 攻撃と回避、説得と看破、逃げと追跡など、人物同士の勝敗を争う場合は opposed（defender は守備側 "a" / "b" / なし "none"）
 4. シナリオで判定が指定されている行動、または結果が不確かな行動（探す、調べる、聞き耳を立てる、説得する、隠れる、追いかけるなど）は skill。技能はPCが持つものか同じ系統のベース技能を選ぶ
 5. 簡単な行動、見回せば誰でも分かること、会話や質問だけの発言は none
-
+${sceneRule}
 注意:
 - 使えるPC名: ${pcNames.join('、') || 'なし'}
 - NPC名: ${npcNames.join('、') || 'なし'}
@@ -333,16 +401,21 @@ ${buildPcSummaryBlock(ctx.members, ctx.customSkills, false)}
 
 ## シナリオ概要と現在の場面
 タイトル: ${ctx.title}
-現在の場面: ${ctx.sceneTitle}
+現在の場面: ${currentScene}
 概要: ${ctx.scenarioSummary || '（なし）'}
 ${formatMysteries(ctx.mysteries)}
 ${scenarioExcerpt ? `\n## シナリオ本文（判定条件の参照用）\n${scenarioExcerpt}` : ''}`;
+
+  // 出力の直前に置かないと、同行するPCと、成功するまで入れない場所と、移動先の共鳴判定の扱いを間違えやすい
+  const sceneReminder = hasScenes
+    ? '\nmove の注意: 「〇〇と2人で」「〇〇と一緒に」移動するときは、宣言した本人と〇〇の両方を pcs に入れる。〇〇がいま別の場面にいても入れる。判定に成功しないと入れない場所なら after_check を true にする。移動先の場面に共鳴判定が指定されていて、そのPCがまだ判定していなければ、check は resonance にする。'
+    : '';
 
   return [
     { role: 'system', content: system },
     {
       role: 'user',
-      content: `${recentLogs.join('\n') || '（まだ発言がありません）'}\n\n${target ? `「${target}」の最後の行動宣言について、判定のJSONオブジェクトだけを出力してください。ほかのPCの行動は別に確認するので、対象にしません。` : '最後のPLの発言について、判定のJSONオブジェクトだけを出力してください。'}`,
+      content: `${recentLogs.join('\n') || '（まだ発言がありません）'}\n\n${target ? `「${target}」の最後の行動宣言について、判定のJSONオブジェクトだけを出力してください。ほかのPCの行動は別に確認するので、判定の対象にしません。` : '最後のPLの発言について、判定のJSONオブジェクトだけを出力してください。'}${sceneReminder}`,
     },
   ];
 }
@@ -363,36 +436,36 @@ export function buildNarrationMessages(ctx: PromptContext): ChatMessage[] {
 {"segments":[{"speaker":"narration","text":"地の文"},{"speaker":"npc:NPC名","expression":"通常|喜|怒|哀|驚","style":"話し方","text":"セリフ"}]}
 - speaker は "narration" か "npc:NPC名"
 - その場にNPCがいなければ narration の1要素以上で返す
-- 日本語だけで書く。英単語や中国語を混ぜない
-- text にはIrodori-TTSのタグ（<whisper>…</whisper>、[笑い] など）を使ってよい`;
+- 日本語だけで書く。英単語や中国語を混ぜない`;
 
   const rulesBlock = `## ルールの要点
 - 判定の要否とダイスはサーバーが処理するため、自分でダイスを振らず、判定値も計算しない
 - 直前の【判定結果】がある場合は、その結果に沿った描写だけを行う
+- シナリオ本文の「★共鳴判定(強度…)」まで描写が進んだら、その行だけを最後の区切りに書いて止める。サーバーが画面から除き、判定を依頼する。成功・失敗の描写は書かない
+- それ以外の、※や▼の行、技能名、強度など、DL向けの指示は描写に書かない
 - 前回の【DL】のあとに行動宣言が複数ある場合は、全員分の結果を描写する
 - ファンブルやダメージ、MP消費、状態付与、秘密送信、情報公開、記憶すべき事実はツールで反映する
 - ${ctx.quickstart ? 'クイックスタート有効（ベース技能と〈∞共鳴〉のみで進行）' : '通常ルール'}${ctx.houseRules ? `\n- ハウスルール: ${ctx.houseRules}` : ''}`;
 
   const pcBlock = buildPcSummaryBlock(ctx.members, ctx.customSkills, true);
 
-  const secretSection =
-    ctx.secretHandouts.length > 0
-      ? [
-          '## 秘匿情報区画（重要）',
-          '以下は該当するPLだけに send_secret で伝える情報です。PL本人が明かすまで全体向けの描写には絶対に出さず、ほのめかしもしないでください。',
-          ...ctx.secretHandouts.map(
-            (s) => `- ${s.characterName ?? s.playerName}（PL: ${s.playerName}）にだけ send_secret で伝える: ${s.text}`,
-          ),
-        ].join('\n')
-      : '';
+  // 禁じてもLLMは秘密を描写に書くため、中身は本人への個別返信のときだけ渡す（spec.md 6.5節）
+  const replyTo = ctx.secretReplyTo?.playerId;
+  const secretSection = ctx.secretHandouts
+    .map((s) => {
+      const who = s.characterName ?? s.playerName;
+      return s.playerId === replyTo
+        ? `## ${who} の秘匿情報（ほかのPLは知らない）\n${s.text}`
+        : `- ${who} には本人のPLだけが知る秘密がある。過去や記憶に話が及んだら、内容を作らずPLに委ねる`;
+    })
+    .join('\n');
 
-  const recentRaw = ctx.events
-    .map(formatEventForPrompt)
-    .filter((l): l is string => Boolean(l));
+  const recentRaw = visibleLogs(ctx.events, replyTo);
 
+  const { label: currentScene, split } = pcScenes(ctx);
   const scenarioExcerpt = formatScenarioBodyExcerpt(
     ctx.scenarioBody,
-    ctx.sceneTitle,
+    currentScene,
     recentRaw.slice(-6).join('\n'),
     3600,
   );
@@ -400,7 +473,7 @@ export function buildNarrationMessages(ctx: PromptContext): ChatMessage[] {
   const scenarioBlock = [
     '## シナリオと現在の場面',
     `タイトル: ${ctx.title}`,
-    `現在の場面: ${ctx.sceneTitle}`,
+    `現在の場面: ${currentScene}${split ? '\nPCが別々の場所にいる。どの場所の描写かが分かるように書き、その場にいないPCには見聞きさせない' : ''}`,
     ctx.scenarioSummary ? `概要: ${ctx.scenarioSummary}` : '',
     ctx.publicHandout ? `公開ハンドアウト: ${ctx.publicHandout}` : '',
     formatMysteries(ctx.mysteries),

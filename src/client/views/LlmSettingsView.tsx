@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { api, type ConnectionTestResult, type LlmPresetView } from '../api.ts';
+import { SpeechSettings } from './SpeechSettings.tsx';
 
 interface LlmSettingsViewProps {
   presets: LlmPresetView[];
@@ -9,12 +10,12 @@ interface LlmSettingsViewProps {
 export function LlmSettingsView({ presets, onChanged }: LlmSettingsViewProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState('');
-  const [baseUrl, setBaseUrl] = useState('http://127.0.0.1:8080/v1');
+  const [baseUrl, setBaseUrl] = useState('http://127.0.0.1:47831/v1');
   const [model, setModel] = useState('strata');
   const [apiKey, setApiKey] = useState('');
   const [clearKey, setClearKey] = useState(false);
   const [temperature, setTemperature] = useState('0.7');
-  const [topP, setTopP] = useState('0.8');
+  const [topP, setTopP] = useState('0.5');
   const [topK, setTopK] = useState('20');
   const [presencePenalty, setPresencePenalty] = useState('0');
   const [extraBody, setExtraBody] = useState('');
@@ -30,12 +31,12 @@ export function LlmSettingsView({ presets, onChanged }: LlmSettingsViewProps) {
   const resetForm = () => {
     setEditingId(null);
     setName('');
-    setBaseUrl('http://127.0.0.1:8080/v1');
+    setBaseUrl('http://127.0.0.1:47831/v1');
     setModel('strata');
     setApiKey('');
     setClearKey(false);
     setTemperature('0.7');
-    setTopP('0.8');
+    setTopP('0.5');
     setTopK('20');
     setPresencePenalty('0');
     setExtraBody('');
@@ -197,6 +198,7 @@ export function LlmSettingsView({ presets, onChanged }: LlmSettingsViewProps) {
             ))}
           </div>
         )}
+        <SpeechSettings />
       </div>
 
       <form className="wizard-aside" onSubmit={handleSave}>

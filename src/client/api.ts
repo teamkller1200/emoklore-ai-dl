@@ -71,6 +71,7 @@ export interface MemberSummary {
   displayName: string;
   role: 'host' | 'pl' | 'spectator';
   characterId: string | null;
+  sceneTitle: string | null;
   declared: boolean;
   ngTopics?: string;
   character:
@@ -135,6 +136,26 @@ export interface ScenarioNpc {
   initial: string;
   note?: string;
   avatarUrl?: string;
+  expressions?: Record<string, string>;
+}
+
+export interface SpeechClip {
+  eventId: string;
+  speaker: string;
+  expression?: string;
+  audio: string;
+}
+
+export interface VoiceView {
+  speaker: string;
+  caption: string;
+  audio: string | null;
+}
+
+export interface AppSettingsView {
+  ttsUrl: string;
+  ttsOk: boolean;
+  dlAvatarUrl: string;
 }
 
 export interface ScenarioMystery {
@@ -267,6 +288,7 @@ export interface RoomSnapshot {
     quickstart: boolean;
     hostPlayerId: string;
   };
+  dlAvatarUrl: string | null;
   viewer: { playerId: string; role: 'host' | 'pl' | 'spectator' };
   aiConfig: SessionAiConfig;
   aiStatus: AiStatusView;
@@ -414,6 +436,14 @@ export const api = {
     request<{ deleted: boolean }>(`/api/llm/presets/${id}`, { method: 'DELETE' }),
   testLlmConnection: (payload: Record<string, unknown>) =>
     request<ConnectionTestResult>('/api/llm/test', { method: 'POST', body: payload }),
+  getSettings: () => request<AppSettingsView>('/api/settings'),
+  updateSettings: (payload: { ttsUrl?: string; dlAvatarUrl?: string }) =>
+    request<AppSettingsView>('/api/settings', { method: 'PUT', body: payload }),
+  listVoices: (roomId: string) => request<{ voices: VoiceView[] }>(`/api/rooms/${roomId}/voices`),
+  previewVoice: (roomId: string, payload: { caption: string; text?: string; audio?: string }) =>
+    request<{ audio: string; text?: string }>(`/api/rooms/${roomId}/voices`, { method: 'POST', body: payload }),
+  saveVoice: (roomId: string, payload: { speaker: string; caption: string; text: string; audio: string }) =>
+    request<{ voices: VoiceView[] }>(`/api/rooms/${roomId}/voices`, { method: 'PUT', body: payload }),
   listScenarios: () => request<{ scenarios: ScenarioCatalogItem[] }>('/api/scenarios'),
   addMemory: (roomId: string, payload: { kind: 'summary' | 'fact' | 'npc'; content: string }) =>
     request<{ entry: MemoryItemView; memory: MemoryItemView[] }>(`/api/rooms/${roomId}/memory`, {
@@ -440,6 +470,7 @@ export function connectRoomSocket(
   token: string,
   handlers: {
     onSnapshot: (snapshot: RoomSnapshot) => void;
+    onSpeech: (clip: SpeechClip) => void;
     onError: (message: string) => void;
     onStatus: (connected: boolean) => void;
     onRoomClosed: () => void;
@@ -455,8 +486,9 @@ export function connectRoomSocket(
     ws = new WebSocket(`${proto}//${location.host}/ws?roomId=${encodeURIComponent(roomId)}&token=${encodeURIComponent(token)}`);
     ws.onopen = () => handlers.onStatus(true);
     ws.onmessage = (ev) => {
-      const msg = JSON.parse(String(ev.data)) as { type: string; snapshot?: RoomSnapshot; message?: string };
+      const msg = JSON.parse(String(ev.data)) as { type: string; snapshot?: RoomSnapshot; clip?: SpeechClip; message?: string };
       if (msg.type === 'snapshot' && msg.snapshot) handlers.onSnapshot(msg.snapshot);
+      else if (msg.type === 'speech' && msg.clip) handlers.onSpeech(msg.clip);
       else if (msg.type === 'error' && msg.message) handlers.onError(msg.message);
       else if (msg.type === 'room_closed') {
         closed = true; // 再接続しない

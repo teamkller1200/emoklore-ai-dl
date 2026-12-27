@@ -14,29 +14,18 @@
 
 ## 1. Strataを起動する
 
-リポジトリ直下の [AI.bat](../AI.bat) を実行する。中身は次のとおり。
+リポジトリ直下の [AI.bat](../AI.bat) を実行する。`D:\Strata\START-qwen4-iq3_xxs-opt.bat` をもとに、ROOT を `D:\Strata\` に固定し、`--pool-cores` を加えている。
 
-```powershell
-strata launch --family qwen4-35b-a3b --model gsq-rco-iq3_xxs-abliterated `
-  --model-path "D:\Strata\models\qwen4-35b-a3b\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf" `
-  --custom-label gsq-iq3_xxs-abliterated `
-  --drafting dflash2 --context 256k --vision off --parallel 1 --access local --port 8080 --pool-cores 2,4,6,8,10
-```
+起動の手順は次のとおり。
 
-| オプション | 理由 |
-| --- | --- |
-| `--model-path`、`--custom-label` | 手元のGSQ-RCO IQ3_XXS（abliteration版）を自分のビルドとして読ませる |
-| `--drafting dflash2` | 下書きモデルで出力を速くする。DFlash2は1リクエストずつしか処理しないため `--parallel 1` にする |
-| `--context 256k` | 長いセッションのログを入れるため |
-| `--vision off` | 画像は使わないため。メモリを節約できる |
-| `--access local` | このPCからだけ接続できるようにする。友人はアプリサーバー経由で使い、LLMには直接つながない |
-| `--pool-cores 2,4,6,8,10` | TTS用にCPUのコア6〜7を空けるため、計算用スレッドをコア1〜5に固定する（spec.md 2.3節） |
+1. 最適化エンジン `D:\Strata\build-q4-sm86-083-opt\strata.exe` を使う。無いときはエラーで終了する
+2. 起動時に Y/N を聞く。`Y` は制限を解除（`--vram-reserve-mib 512`、`--ram-keep-gib 0`）して最大確保で起動し、`N` は既定どおり（VRAM予約 1024 MiB、システムRAM 8 GiB確保、YouTube等との併用向け）にする。引数に `--plan` を付けると選択を飛ばし、設定の検証だけする
+3. python で `%LOCALAPPDATA%\Strata\install\strata-qwen4-iq3_xxs-opt.json` を生成し、`strata serve --config <CFG> --host 127.0.0.1 --port 47831` で起動する
+4. Strataの直前に、読み上げサーバー（2節のirodori-cpu）が最小化した別ウィンドウで起動される。8081番がすでに応答しているときと、`--plan` を付けたときは起動されない。Strataを止めても読み上げサーバーは残るので、止めるときはそのウィンドウで Ctrl+C を押す
 
-モデルファイルを替えるときは、`--model-path` と `--custom-label` を書き換える。
+設定: コンテキスト256K（`--max-context 262144`、KV int8、`--kv-resident 16384`）、DFlash2下書き（`--spec 6`、`--draft-conf 0.35`）、vision有効（`mmproj-BF16.gguf`）、thinking有効（`effort: high`）、`presence_penalty 0.0`。モデルファイルを替えるときは、AI.bat冒頭のパス変数（`NATIVE_GGUF`、`PLE_GGUF` など）を書き換える。
 
-起動時のログに `CPU workers on logical processors 2,4,6,8,10` と出ることを確かめる。APIは `http://127.0.0.1:8080/v1` で待ち受ける。
-
-Qwen4-35B-A3B（`q4_lite` エンジン 0.1.84）で `--pool-cores 2,4,6,8,10` が有効なことは、`%LOCALAPPDATA%\Strata\launch\gsq-rco-iq3_xxs-abliterated-64k.engine.log` の起動ログ（`5 pool workers on logical processors 2,4,6,8,10, the host thread on 0`、`CPU workers on logical processors 2,4,...,10`）で確認した（2026-12-19）。
+APIは `http://127.0.0.1:47831/v1` で待ち受ける。`--pool-cores 2,4,6,8,10` を指定し、コア6〜7をTTS用に空ける（spec.md 2.3節）。
 
 ## 2. WSL2でirodori-cpuを起動する
 
@@ -48,13 +37,14 @@ Qwen4-35B-A3B（`q4_lite` エンジン 0.1.84）で `--pool-cores 2,4,6,8,10` �
 | irodori-cpu | 0.2.0。`/root/.local/bin/irodori-cpu` |
 | モデル | `irodori-tts-v5-pdd4`（本番で使用、spec.md 2.2節）と、比較テスト用の `irodori-tts-v5-mf`（どちらもq8_0、各約1.6 GB）。`~/.cache/speech.cpp/models/` にある |
 
-PowerShellから次のコマンドで起動する。ポートはStrataの8080とぶつからないよう8081にする。止めるときは Ctrl+C を押す。
+[AI.bat](../AI.bat) を実行すると一緒に起動される。単独で起動するときは、PowerShellから次のコマンドを実行する。ポートはStrataの47831とぶつからないよう8081にする。止めるときは Ctrl+C を押す。
 
 ```powershell
 wsl -e bash -c "~/.local/bin/irodori-cpu serve irodori-tts-v5-pdd4 --threads 2 --port 8081"
 ```
 
 - `tts-test.mjs` でMFと比べるときは、`serve` の引数に `irodori-tts-v5-mf` も並べる（2つのモデルを読み込むと、WSL2のメモリ4 GBのうち約1.9 GBを使う）
+- アプリの読み上げも、この起動方法で使える。声の登録（4節の `--add-voice`）は要らない
 - `--threads 2` は省かない。irodori-cpuは、WSL2の2つの仮想CPUを1つの物理コアの2スレッドと見なし、指定しないと1スレッドで動く
 - 起動すると `listening on 127.0.0.1:8081` と表示される。Windows側から `http://127.0.0.1:8081/health` を開いて `{"status":"ok"}` が返れば準備できている。返らない場合は、WSL2のlocalhost転送が無効になっていないかを確かめる
 

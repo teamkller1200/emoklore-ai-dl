@@ -10,6 +10,7 @@ const app = createAppServer({
   uploadsDir: join(DATA_DIR, 'uploads'),
   staticDir: join(process.cwd(), 'dist', 'client'),
   scenarioCatalogDir: process.env.SCENARIO_DIR ?? join(process.cwd(), 'scenarios'),
+  ttsUrl: process.env.TTS_URL ?? 'http://127.0.0.1:8081/v1',
 });
 
 app.server.listen(PORT, HOST, () => {

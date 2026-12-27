@@ -1,3 +1,4 @@
+import { EMOTIONS } from '../../rules/index.ts';
 import type { NarrationSegment } from '../events.ts';
 
 export function parseJsonRelaxed(raw: string): unknown | null {
@@ -26,10 +27,42 @@ export function parseJsonRelaxed(raw: string): unknown | null {
   return null;
 }
 
+// LLMの出力とホストの入力を、保存できる区切りにそろえる
+export function normalizeSegments(items: readonly unknown[]): NarrationSegment[] {
+  return items.flatMap((item) => {
+    const rec = (item ?? {}) as Record<string, unknown>;
+    const str = (key: string): string => (typeof rec[key] === 'string' ? rec[key].trim() : '');
+    if (!str('text')) return [];
+    return [{
+      speaker: str('speaker') || 'narration',
+      text: str('text'),
+      ...(str('expression') ? { expression: str('expression') } : {}),
+      ...(str('style') ? { style: str('style') } : {}),
+    }];
+  });
+}
+
 export interface ParsedNarration {
   segments: NarrationSegment[];
   parsedAsJson: boolean;
   strict: boolean;
+}
+
+// 閉じかっこの過不足や途切れで壊れたJSONから、読める区切りを拾う
+function salvageSegments(raw: string): Record<string, string>[] {
+  const segments: Record<string, string>[] = [];
+  let cur: Record<string, string> = {};
+  for (const [, key, value, close] of raw.matchAll(/"(speaker|expression|style|text)"\s*:\s*"((?:[^"\\]|\\.)*)("?)/g)) {
+    const text = value!.replace(/\\n/g, '\n').replace(/\\(.)/g, '$1');
+    if (key === 'speaker') cur = {};
+    // 途切れた文字列は、文の終わりまでを残す
+    cur[key!] = close ? text : text.replace(/[^。！？]*$/, '');
+    if (key === 'text') {
+      segments.push(cur);
+      cur = {};
+    }
+  }
+  return segments;
 }
 
 export function parseNarrationOutput(raw: string): ParsedNarration {
@@ -52,29 +85,10 @@ export function parseNarrationOutput(raw: string): ParsedNarration {
       ? (obj as Record<string, unknown>).segments
       : null;
 
-  if (Array.isArray(rawSegments)) {
-    const segments: NarrationSegment[] = [];
-    for (const item of rawSegments) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as Record<string, unknown>;
-      const text = typeof rec.text === 'string' ? rec.text.trim() : '';
-      if (!text) continue;
-      const speaker =
-        typeof rec.speaker === 'string' && rec.speaker.trim()
-          ? rec.speaker.trim()
-          : 'narration';
-      const seg: NarrationSegment = { speaker, text };
-      if (typeof rec.expression === 'string' && rec.expression.trim()) {
-        seg.expression = rec.expression.trim();
-      }
-      if (typeof rec.style === 'string' && rec.style.trim()) {
-        seg.style = rec.style.trim();
-      }
-      segments.push(seg);
-    }
-    if (segments.length > 0) {
-      return { segments, parsedAsJson: true, strict };
-    }
+  const parsedAsJson = Array.isArray(rawSegments);
+  const segments = normalizeSegments(parsedAsJson ? rawSegments : salvageSegments(trimmed));
+  if (segments.length > 0) {
+    return { segments, parsedAsJson, strict: strict && parsedAsJson };
   }
 
   // JSONとして読めない出力は地の文として表示する（spec.md 6.2節）
@@ -130,6 +144,43 @@ export function filterPcSegments(
   return { kept, dropped };
 }
 
+export interface ResonanceMark {
+  strength: number;
+  increase: number;
+  emotions: string[];
+  raw: string;
+}
+
+// 描写がシナリオの「★共鳴判定(強度4+@／上昇1) ∞共鳴感情：…」まで進むと、LLMはその行を書き写す。
+// before はその行より前の区切り、rest は行だけを除いた全部の区切り
+export function takeResonanceMark(segments: readonly NarrationSegment[]): {
+  mark: ResonanceMark | null;
+  before: NarrationSegment[];
+  rest: NarrationSegment[];
+} {
+  const lineRe = /★?[ 　]*共鳴判定[^\n]{0,12}?強度[ 　:：]*[\d０-９]+[^\n]*/;
+  const withText = (seg: NarrationSegment, text: string): NarrationSegment[] => (text.trim() ? [{ ...seg, text: text.trim() }] : []);
+  let mark: ResonanceMark | null = null;
+  let before: NarrationSegment[] = [];
+  const rest: NarrationSegment[] = [];
+  for (const seg of segments) {
+    const m = lineRe.exec(seg.text);
+    if (m && !mark) {
+      const raw = m[0].normalize('NFKC').trim();
+      const at = (name: string): number => raw.indexOf(name);
+      mark = {
+        strength: Number(/強度[ :]*(\d+)/.exec(raw)![1]),
+        increase: Number(/上昇[ :]*(\d+)/.exec(raw)?.[1] ?? 1),
+        emotions: EMOTIONS.map((e) => e.name).filter((n) => at(n) >= 0).sort((a, b) => at(a) - at(b)),
+        raw,
+      };
+      before = [...rest, ...withText(seg, seg.text.slice(0, m.index))];
+    }
+    rest.push(...withText(seg, m ? seg.text.replace(m[0], '') : seg.text));
+  }
+  return { mark, before: mark ? before : rest, rest };
+}
+
 const STOP_WORDS = new Set([
   'こと', 'もの', 'ため', 'よう', 'それ', 'これ', 'あれ', 'どれ',
   'ここ', 'そこ', 'あそこ', 'とき', '場合', '内容', '情報', '対象',
@@ -167,6 +218,10 @@ export function extractSecretKeywords(
         candidates.add(w);
       }
     }
+    // 「水無瀬 葵」のような氏名は、1文字の名だけでも漏れになる
+    for (const match of raw.matchAll(/(?<![一-龠々])([一-龠々]{1,4})[ 　]([一-龠々]{1,4})(?![一-龠々])/g)) {
+      for (const w of [match[1]!, match[2]!]) if (!STOP_WORDS.has(w) && !publicJoined.includes(w)) candidates.add(w);
+    }
     // 漢字・カタカナの2〜12文字連続語（固有名詞候補）
     for (const match of raw.matchAll(/[一-龠々ァ-ヴー]{2,12}/g)) {
       const w = match[0];
@@ -176,8 +231,7 @@ export function extractSecretKeywords(
     }
   }
 
-  // 長い語を先に並べ、上位40件に抑える
-  return [...candidates].sort((a, b) => b.length - a.length).slice(0, 40);
+  return [...candidates].sort((a, b) => b.length - a.length);
 }
 
 export function detectSecretLeak(

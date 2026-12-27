@@ -43,12 +43,15 @@ test('scenario-catalog: 自己チェック・壊れたファイルの除外・�
   mkdirSync(join(dir, 'valid', 'npc'), { recursive: true });
   mkdirSync(join(dir, 'valid', 'bg'));
   writeFileSync(join(dir, 'valid', 'npc', '佐伯.png'), png);
+  writeFileSync(join(dir, 'valid', 'npc', '佐伯_喜.png'), png);
+  writeFileSync(join(dir, 'valid', 'npc', 'n1_怒.png'), png);
   writeFileSync(join(dir, 'valid', 'npc', '別人.png'), png);
   writeFileSync(join(dir, 'valid', 'bg', '書斎.png'), png);
   writeFileSync(join(dir, 'valid', 'bg', '偽物.png'), '画像ではない');
   const imageWarnings: string[] = [];
   const images = importScenarioImages(dir, entries[0]!, uploads, (message) => imageWarnings.push(message));
   assert.match(images.npcs[0]!.avatarUrl!, /^\/uploads\//);
+  assert.deepEqual(Object.keys(images.npcs[0]!.expressions!), ['喜', '怒']);
   assert.deepEqual(Object.keys(images.backgrounds), ['書斎']);
   assert.equal(imageWarnings.length, 2);
 

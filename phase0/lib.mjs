@@ -2,12 +2,12 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-export const LLM_URL = process.env.LLM_URL ?? 'http://127.0.0.1:8080/v1';
+export const LLM_URL = process.env.LLM_URL ?? 'http://127.0.0.1:47831/v1';
 export const TTS_URL = process.env.TTS_URL ?? 'http://127.0.0.1:8081/v1';
 
 // Qwen4-35B-A3B の思考なしの推奨値（spec.md 2.1節）
 // presence_penalty は Qwen4 推奨の 1.5 だと日本語の仮名・漢字が避けられ、誤字や英単語が混ざるため 0.0 にする
-export const SAMPLING = { temperature: 0.7, top_p: 0.8, top_k: 20, presence_penalty: Number(process.env.PRESENCE_PENALTY ?? 0), reasoning_effort: 'none' };
+export const SAMPLING = { temperature: 0.7, top_p: 0.5, top_k: 20, presence_penalty: Number(process.env.PRESENCE_PENALTY ?? 0), reasoning_effort: 'none' };
 
 // OpenAI互換の Chat Completions をストリーミングで呼び、本文・ツール呼び出し・時間を集める
 export async function chatStream(body) {
