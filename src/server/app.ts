@@ -461,6 +461,13 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
       pendingEchoes: rebuilt.pendingEchoes,
       declarationCount: plMembers.filter((m) => m.declared).length,
       declarationTargetCount: plMembers.length,
+      canProceed:
+        parseSessionAiConfig(session.ai_config_json).aiDlEnabled &&
+        session.state === 'playing' &&
+        rebuilt.pendingChecks.length === 0 &&
+        rebuilt.pendingEchoes.length === 0 &&
+        !rebuilt.pendingApproval &&
+        hasTurnInput(rebuilt),
       activeSpeaker: rebuilt.activeSpeaker,
       stopped: rebuilt.stopped,
       lastSeq: rebuilt.lastSeq,
@@ -495,7 +502,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
   );
   aiEngine = new AiDlEngine(db, (sid) => broadcastSnapshot(sid), (event) => speech.enqueue(event), options.rulebookPath ?? join(dirname(options.dbPath), 'rulebook.json'));
 
-  // 秘密メッセージとルール質問はすぐに、行動宣言は全員そろってからAI-DLへ渡す
+  // 秘密メッセージとルール質問はすぐにAI-DLへ渡す。行動宣言は、全員そろうか「進める」が押されると渡す
   const maybeStartAiOnChat = (
     sessionId: string,
     kind: 'action' | 'secret_to_dl' | 'rule_question',
@@ -531,19 +538,26 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
       return;
     }
     if (rebuilt.pendingChecks.length > 0 || rebuilt.pendingEchoes.length > 0) return;
-    // ラウンド進行中は1人ずつ行動するので、全員を待たない
-    if (!rebuilt.round) {
-      const waiting = (
-        db
-          .prepare(
-            `SELECT player_id FROM session_members
-             WHERE session_id = ? AND (role = 'pl' OR (role = 'host' AND character_id IS NOT NULL))`,
-          )
-          .all(sessionId) as unknown as Array<{ player_id: string }>
-      ).some((m) => !rebuilt.declarations.includes(m.player_id));
-      if (waiting) return;
-    }
-    void aiEngine.runTurn(sessionId);
+    // ラウンド進行中は、全員の手番が終わるのを待つ
+    const waiting = rebuilt.round
+      ? rebuilt.round.currentId !== null
+      : (
+          db
+            .prepare(
+              `SELECT player_id FROM session_members
+               WHERE session_id = ? AND (role = 'pl' OR (role = 'host' AND character_id IS NOT NULL))`,
+            )
+            .all(sessionId) as unknown as Array<{ player_id: string }>
+        ).some((m) => !rebuilt.declarations.includes(m.player_id));
+    if (!waiting) runPlayerTurn(sessionId, rebuilt);
+  };
+
+  // 「進める」で描写に渡すものがあるか
+  const hasTurnInput = (rebuilt: ReturnType<typeof rebuildSessionState>): boolean =>
+    rebuilt.declarations.length > 0 || rebuilt.checkRolled || rebuilt.round?.currentId === null;
+
+  const runPlayerTurn = (sessionId: string, rebuilt: ReturnType<typeof rebuildSessionState>): void => {
+    void aiEngine.runTurn(sessionId, { skipGate: rebuilt.declarations.length === 0, afterChecks: rebuilt.checkRolled });
   };
 
   const maybeStartAiAfterChecks = (sessionId: string): void => {
@@ -552,7 +566,8 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
     const aiConfig = parseSessionAiConfig(session.ai_config_json);
     if (!aiConfig.aiDlEnabled) return;
     const rebuilt = rebuildSessionState(db, sessionId);
-    if (rebuilt.pendingChecks.length === 0 && rebuilt.pendingEchoes.length === 0 && !rebuilt.pendingApproval) {
+    // ホストだけが依頼した判定は、続けて別の人にも依頼できるよう「進める」を待つ
+    if (rebuilt.aiCheckRequested && rebuilt.pendingChecks.length === 0 && rebuilt.pendingEchoes.length === 0 && !rebuilt.pendingApproval) {
       void aiEngine.runTurn(sessionId, { skipGate: true, afterChecks: true });
     }
   };
@@ -745,6 +760,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
               numDice: resolved.level + diceBonus,
               threshold,
               reason: reason || `対抗判定（相手: ${oppName}）`,
+              byHost: true,
             });
           };
 
@@ -822,6 +838,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
             numDice: resolved.level + diceBonus,
             threshold,
             reason,
+            byHost: true,
           });
         } else {
           const strength = Number.isInteger(msg.strength) ? Number(msg.strength) : 5;
@@ -846,6 +863,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
             numDice,
             threshold: strength,
             reason,
+            byHost: true,
           });
         }
         broadcastSnapshot(meta.roomId);
@@ -1241,7 +1259,7 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
         return;
       }
 
-      // 全員の行動宣言を待たずにAI-DLへ渡す
+      // 行動宣言とホストが依頼した判定の結果を、まとめてAI-DLへ渡す
       if (actionType === 'proceed') {
         if (isSpectator) throw new Error('観戦者は操作できません');
         if (session.state !== 'playing') throw new Error('セッションの進行中だけ操作できます');
@@ -1249,8 +1267,8 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
         if (aiEngine.getStatus(meta.roomId).busy) throw new Error('AI-DLが生成中です。終わるまで待ってください');
         const rebuilt = rebuildSessionState(db, meta.roomId);
         requireActionsDone(rebuilt);
-        if (rebuilt.declarations.length === 0) throw new Error('行動宣言がまだありません');
-        void aiEngine.runTurn(meta.roomId);
+        if (!hasTurnInput(rebuilt)) throw new Error('行動宣言がまだありません');
+        runPlayerTurn(meta.roomId, rebuilt);
         return;
       }
 
@@ -1313,7 +1331,8 @@ export function createAppServer(options: AppServerOptions): AppServerHandle {
           characterName: next.participants.find((p) => p.id === characterId)?.name ?? '',
         });
         broadcastSnapshot(meta.roomId);
-        if (rebuildSessionState(db, meta.roomId).round?.currentId === null) maybeStartAiAfterChecks(meta.roomId);
+        const after = rebuildSessionState(db, meta.roomId);
+        if (after.round?.currentId === null && parseSessionAiConfig(session.ai_config_json).aiDlEnabled) runPlayerTurn(meta.roomId, after);
         return;
       }
 

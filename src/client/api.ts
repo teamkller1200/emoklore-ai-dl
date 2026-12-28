@@ -319,6 +319,7 @@ export interface RoomSnapshot {
   pendingEchoes: PendingEchoView[];
   declarationCount: number;
   declarationTargetCount: number;
+  canProceed: boolean;
   activeSpeaker: string | null;
   stopped: boolean;
   lastSeq: number;

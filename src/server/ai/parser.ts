@@ -110,6 +110,69 @@ export function stripTtsTags(text: string): string {
     .trim();
 }
 
+export const splitSentences = (text: string): string[] => text.split(/(?<=[。！？\n])/);
+
+// Shift_JISにある漢字を日本語の漢字とみなす。「说」「这」などの簡体字は入っていない
+const JAPANESE_CHARS = (() => {
+  const bytes: number[] = [];
+  for (let hi = 0x81; hi <= 0xfc; hi++) {
+    if (hi >= 0xa0 && hi <= 0xdf) continue;
+    for (let lo = 0x40; lo <= 0xfc; lo++) if (lo !== 0x7f) bytes.push(hi, lo);
+  }
+  return new Set(new TextDecoder('shift_jis').decode(new Uint8Array(bytes)));
+})();
+
+// 日本語の文に混ざった外国語を返す。シナリオやPLの発言（known）に出た語は除く
+// shortcut: 日本語にもある漢字だけの中国語は、実機で出た語しか見つけない。見逃しが目立ったら語を足す
+export function findForeign(text: string, known: string): string[] {
+  const lower = known.toLowerCase();
+  const words = (text.match(/[A-Za-z]{2,}/g) ?? []).filter((w) => !/^(?:HP|MP|DL|PL|PC|NPC|KP|TRPG|SOS|OK)$/.test(w) && !lower.includes(w.toLowerCase()));
+  const kanji = (text.match(/\p{Script=Han}/gu) ?? []).filter((c) => !JAPANESE_CHARS.has(c) && !known.includes(c));
+  const phrases = text.match(/那[个個是里]|在那|或者|什么|我们|你们/g) ?? [];
+  const others = text.match(/(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}])\p{L})+/gu) ?? [];
+  return [...words, ...kanji, ...phrases, ...others];
+}
+
+// 文を除いて対にならなくなったかぎかっこを直す。余った閉じかっこは消し、足りない閉じかっこは末尾に足す
+function balanceBrackets(text: string): string {
+  const open: string[] = [];
+  let out = '';
+  for (const c of text) {
+    if (c === '「' || c === '『') open.push(c === '「' ? '」' : '』');
+    else if ((c === '」' || c === '』') && open.pop() !== c) continue;
+    out += c;
+  }
+  return out + open.reverse().join('');
+}
+
+// 直近の描写と同じ文が、文字数で半分以上を占めるかを調べる。rest は、同じ文が合計40文字以上あるときに、その文を除いた残り
+export function findRepeats(
+  segments: readonly NarrationSegment[],
+  previous: readonly string[],
+): { repeated: boolean; rest: NarrationSegment[] } {
+  const normalize = (text: string): string => stripTtsTags(text).replace(/[\s「」『』]/g, '');
+  const past = previous.map(normalize).join('\n');
+  let total = 0;
+  let same = 0;
+  const rest = segments.flatMap((seg) => {
+    const kept = splitSentences(seg.text)
+      .filter((sentence) => {
+        const key = normalize(sentence);
+        total += key.length;
+        // 「ドォォン！」のような短い文は、くり返しても自然なので数えない
+        if (key.length < 8 || !past.includes(key)) return true;
+        same += key.length;
+        return false;
+      })
+      .join('')
+      .trim();
+    const text = kept === seg.text.trim() ? kept : balanceBrackets(kept);
+    return /[^\s「」『』]/.test(text) ? [{ ...seg, text }] : [];
+  });
+  if (same < 40) return { repeated: false, rest: [...segments] };
+  return { repeated: same * 2 >= total, rest };
+}
+
 export function filterPcSegments(
   segments: readonly NarrationSegment[],
   pcNames: readonly string[],
@@ -151,6 +214,8 @@ export interface ResonanceMark {
   raw: string;
 }
 
+const RESONANCE_LINE_RE = /★?[ 　]*共鳴判定[^\n]{0,12}?強度[ 　:：]*[\d０-９]+[^\n]*/;
+
 // 描写がシナリオの「★共鳴判定(強度4+@／上昇1) ∞共鳴感情：…」まで進むと、LLMはその行を書き写す。
 // before はその行より前の区切り、rest は行だけを除いた全部の区切り
 export function takeResonanceMark(segments: readonly NarrationSegment[]): {
@@ -158,13 +223,12 @@ export function takeResonanceMark(segments: readonly NarrationSegment[]): {
   before: NarrationSegment[];
   rest: NarrationSegment[];
 } {
-  const lineRe = /★?[ 　]*共鳴判定[^\n]{0,12}?強度[ 　:：]*[\d０-９]+[^\n]*/;
   const withText = (seg: NarrationSegment, text: string): NarrationSegment[] => (text.trim() ? [{ ...seg, text: text.trim() }] : []);
   let mark: ResonanceMark | null = null;
   let before: NarrationSegment[] = [];
   const rest: NarrationSegment[] = [];
   for (const seg of segments) {
-    const m = lineRe.exec(seg.text);
+    const m = RESONANCE_LINE_RE.exec(seg.text);
     if (m && !mark) {
       const raw = m[0].normalize('NFKC').trim();
       const at = (name: string): number => raw.indexOf(name);
@@ -179,6 +243,17 @@ export function takeResonanceMark(segments: readonly NarrationSegment[]): {
     rest.push(...withText(seg, m ? seg.text.replace(m[0], '') : seg.text));
   }
   return { mark, before: mark ? before : rest, rest };
+}
+
+// シナリオ本文にある共鳴判定の指定を、直前の3行と一緒に並べる。感情が次の行に書かれていることもある
+export function listResonanceMarks(body: string): Array<{ mark: ResonanceMark; context: string }> {
+  const lines = body.split('\n').map((l) => l.trim()).filter(Boolean);
+  return lines.flatMap((line, i) => {
+    const read = (text: string) => takeResonanceMark([{ speaker: 'narration', text }]).mark;
+    let mark = read(line);
+    if (mark?.emotions.length === 0) mark = read(`${line} ${lines[i + 1] ?? ''}`);
+    return mark && mark.emotions.length > 0 ? [{ mark, context: lines.slice(Math.max(0, i - 3), i).join(' ') }] : [];
+  });
 }
 
 const STOP_WORDS = new Set([

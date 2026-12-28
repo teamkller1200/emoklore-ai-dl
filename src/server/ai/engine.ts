@@ -5,6 +5,7 @@ import {
   getSkillCatalog,
   matchEmotion,
   resolveSkillForCheck,
+  rollFormula,
 } from '../../rules/index.ts';
 import type { Abilities, CharacterSkill, CheckResult, ResonanceEmotions, SkillDef } from '../../rules/index.ts';
 import { generateId } from '../auth.ts';
@@ -18,13 +19,17 @@ import {
   type SessionEventRecord,
 } from '../events.ts';
 import { requestChatCompletion, type ChatMessage, type ParsedToolCall } from './client.ts';
-import { advanceGauge, parseGauge, runGate, runProgressCheck, runSceneCheck, withoutRandomness, type ValidatedGateDecision } from './gate.ts';
+import { advanceGauge, parseGauge, runForeignFix, runGate, runProgressCheck, runResonanceCheck, runSceneCheck, withoutRandomness, type ValidatedGateDecision } from './gate.ts';
 import { listMemories, shouldSummarizeMemory, summarizeMemory } from './memory.ts';
 import {
   detectSecretLeak,
   filterPcSegments,
+  listResonanceMarks,
   parseJsonRelaxed,
+  findForeign,
+  findRepeats,
   parseNarrationOutput,
+  splitSentences,
   stripTtsTags,
   takeResonanceMark,
   type ResonanceMark,
@@ -38,6 +43,7 @@ import {
   buildRuleAnswerMessages,
   buildRulePickMessages,
   currentGauges,
+  formatEventForPrompt,
   visibleLogs,
   type Gauge,
   type PromptContext,
@@ -108,6 +114,8 @@ export function dedupeDecisions(decisions: readonly ValidatedGateDecision[]): Va
       const targets = d.targets.filter((t) => isNew(`resonance:${d.emotion}:${t.characterId}`));
       return targets.length > 0 ? [{ ...d, targets }] : [];
     }
+    // shortcut: 1ターンに同じダイスは1回だけ振る。PCごとに別の出目が要る場面が出たら、PCごとに分ける
+    if (d.check === 'dice') return isNew(`dice:${d.count}D${d.sides}`) ? [d] : [];
     if (d.check === 'possession') return isNew(`possession:${d.emotion}:${d.target.characterId}`) ? [d] : [];
     if (d.check === 'opposed' && d.a.pc && d.b.pc) {
       return isNew(`opposed:${[d.a.pc.characterId, d.b.pc.characterId].sort().join(':')}`) ? [d] : [];
@@ -320,6 +328,38 @@ export class AiDlEngine {
           emotion: by('exact') ?? by('roots_category') ?? mark.emotions[0]!,
         };
       });
+  }
+
+  // 描写が共鳴判定の行を書き写さずにその場面へ進んだときの依頼を作る
+  private async findMissedResonance(
+    sessionId: string,
+    opts: RunTurnOptions,
+    preset: ReturnType<typeof resolvePresetForPurpose>,
+  ): Promise<ValidatedGateDecision[]> {
+    const { session, promptCtx } = this.loadContext(sessionId, opts, preset.contextLength);
+    const marks = listResonanceMarks(promptCtx.scenarioBody);
+    if (marks.length === 0 || session.state !== 'playing') return [];
+    const { events } = promptCtx;
+    const isSame = (e: (typeof events)[number], mark: ResonanceMark): boolean =>
+      e.type === 'check_requested' && e.payload.kind === 'resonance' && e.payload.strength === mark.strength && mark.emotions.includes(String(e.payload.emotion));
+    try {
+      this.setStatus(sessionId, { busy: true, stage: 'gate', message: 'AI-DLが共鳴判定の要否を確認しています…' });
+      const found = await runResonanceCheck(preset, promptCtx, marks.map((m) => ({ ...m, done: events.some((e) => isSame(e, m.mark)) })));
+      if (!found || this.disposed) return [];
+      const { mark, scene } = found;
+      // 同じ場面にいる間は、同じPCに同じ判定を2回依頼しない
+      const asked = new Set(events.slice(events.findLastIndex((e) => e.type === 'scene_changed') + 1).filter((e) => isSame(e, mark)).map((e) => e.payload.characterId));
+      const targets = this.decisionsFromMark(mark, promptCtx).flatMap((d) => (d.check === 'resonance' && !asked.has(d.targets[0]!.characterId) ? [d] : []));
+      // 描写が先に場面を進めたので、依頼の前に場面を合わせる。後で場面が変わると、同じ判定がもう一度依頼される
+      if (scene) this.moveCharacters(sessionId, promptCtx, new Map(targets.map((d) => [d.targets[0]!.characterId, scene])));
+      return targets;
+    } catch (err) {
+      if (this.disposed) return [];
+      appendEvent(this.db, sessionId, 'host_notice', {
+        message: `共鳴判定の要否を確認できませんでした。必要なら手で依頼してください: ${err instanceof Error ? err.message : '不明なエラー'}`,
+      }, session.host_player_id);
+      return [];
+    }
   }
 
   private emitCheckEventsFromGate(
@@ -553,6 +593,8 @@ export class AiDlEngine {
         return;
       }
 
+      let diceRolled = false;
+      const rollers: string[] = [];
       // 1. gate（判定の要否確認）
       if (!opts.skipGate) {
         this.setStatus(sessionId, { busy: true, stage: 'gate', message: 'AI-DLが判定の要否を確認しています…' });
@@ -589,7 +631,17 @@ export class AiDlEngine {
         this.moveCharacters(sessionId, promptCtx, moves);
         let requested = false;
         for (const decision of dedupeDecisions(decisions)) {
-          if (this.emitCheckEventsFromGate(session, decision, members, customSkills)) requested = true;
+          if (decision.check === 'dice') {
+            const formula = `${decision.count}D${decision.sides}`;
+            appendEvent(this.db, sessionId, 'dice_rolled', {
+              characterId: decision.target.characterId,
+              characterName: decision.target.characterName,
+              formula,
+              ...rollFormula(formula),
+            });
+            diceRolled = true;
+            rollers.push(decision.target.characterId);
+          } else if (this.emitCheckEventsFromGate(session, decision, members, customSkills)) requested = true;
         }
         if (requested) {
           appendEvent(this.db, sessionId, 'declarations_cleared', { actorPlayerId: 'ai-dl' });
@@ -597,7 +649,7 @@ export class AiDlEngine {
         }
       }
 
-      if (opts.afterChecks) {
+      if (opts.afterChecks || diceRolled) {
         await this.advanceProgress(sessionId, opts, gatePreset);
         if (this.disposed) return;
         const { promptCtx } = this.loadContext(sessionId, opts, gatePreset.contextLength);
@@ -605,6 +657,17 @@ export class AiDlEngine {
           this.setStatus(sessionId, { busy: true, stage: 'gate', message: 'AI-DLがPCのいる場面を確認しています…' });
           const moves = await runSceneCheck(gatePreset, promptCtx);
           if (this.disposed) return;
+          // LLMは宣言した人だけを動かすことがあるため、振った人と同じ場面にいたPCも一緒に動かす
+          // shortcut: 振った人だけが移るシナリオでも全員が動く。そのときはホストが場面を戻す
+          for (const roller of rollers) {
+            const from = promptCtx.charScenes[roller];
+            const to = moves.get(roller);
+            if (!to || to === from) continue;
+            for (const m of promptCtx.members) {
+              const other = m.character?.id;
+              if (other && promptCtx.charScenes[other] === from && (moves.get(other) ?? from) === from) moves.set(other, to);
+            }
+          }
           this.moveCharacters(sessionId, promptCtx, moves);
         }
       }
@@ -634,7 +697,7 @@ export class AiDlEngine {
         return findLeak([{ speaker: 'narration', text: Object.values(tc.args ?? {}).join('\n') }]).length > 0;
       };
 
-      const callNarration = async (extraReminder?: string): Promise<string> => {
+      const callNarration = async (extraReminder?: string, useTools = dlPreset.supportsTools): Promise<string> => {
         const ctx = extraReminder
           ? { ...loaded.promptCtx, regenerateReminder: extraReminder }
           : loaded.promptCtx;
@@ -644,15 +707,15 @@ export class AiDlEngine {
         for (let round = 0; round < 4; round++) {
           const res = await requestChatCompletion(dlPreset, {
             messages,
-            tools: dlPreset.supportsTools ? NARRATION_TOOL_DEFS : undefined,
-            toolChoice: dlPreset.supportsTools ? 'auto' : undefined,
+            tools: useTools ? NARRATION_TOOL_DEFS : undefined,
+            toolChoice: useTools ? 'auto' : undefined,
             maxTokens: 1200,
             timeoutMs: 60_000,
           });
           if (this.disposed) return '';
           if (res.content.trim()) finalContent = res.content;
 
-          if (!dlPreset.supportsTools || res.toolCalls.length === 0) break;
+          if (!useTools || res.toolCalls.length === 0) break;
 
           messages.push({
             role: 'assistant',
@@ -728,8 +791,58 @@ export class AiDlEngine {
         }
       }
 
+      // 直近の描写を写しただけなら1回だけ書き直させ、それでも写していたら同じ文を除く
+      const recentNarrations = loaded.promptCtx.events
+        .filter(
+          (e) =>
+            (e.type === 'dl_narration' && e.payload.isRuleAnswer !== true) ||
+            (e.type === 'dl_secret' && e.visibleTo === opts.secretReplyTo?.playerId),
+        )
+        .slice(-3)
+        .flatMap((e) => formatEventForPrompt(e) ?? []);
+      if (findRepeats(filtered.kept, recentNarrations).repeated) {
+        // ツールは最初の生成で実行済みなので渡さない。渡すとダメージなどが二重に反映される
+        const retry = await callNarration(
+          '書いた文章が、直近の【DL】とほぼ同じでした。直近の【DL】の文を使わず、最後の行動宣言で新しく起きたことだけを短く書いてください。これまでの出来事を並べ直さないでください。',
+          false,
+        ).catch(() => '');
+        if (this.disposed) return;
+        const retried = filterPcSegments(parseNarrationOutput(retry).segments, pcNames).kept;
+        if (retried.length > 0) filtered.kept = retried;
+        if (findRepeats(filtered.kept, recentNarrations).repeated) {
+          appendEvent(
+            this.db,
+            sessionId,
+            'host_notice',
+            { aiTurnId, message: '書き直しても直近の描写と同じ文が半分以上あったため、同じ文を除きました。' },
+            loaded.session.host_player_id,
+          );
+        }
+      }
+
+      // 一部だけの写しも、ログに残すと次の描写でまた写されるため除く
+      filtered.kept = findRepeats(filtered.kept, recentNarrations).rest;
+
+      // PLが読む前に、外国語が混ざった文だけを直す
+      const known = [
+        loaded.scenarioBody,
+        ...pcNames,
+        ...loaded.promptCtx.npcs.map((n) => n.name),
+        ...loaded.promptCtx.events.flatMap((e) => (e.type === 'chat' ? String(e.payload.text ?? '') : [])),
+      ].join('\n');
+      const foreign = [
+        ...new Set(filtered.kept.flatMap((s) => splitSentences(s.text)).filter((s) => findForeign(s, known).length > 0)),
+      ];
+      if (foreign.length > 0) {
+        const fixed = await runForeignFix(dlPreset, foreign, known);
+        if (this.disposed) return;
+        const fixes = new Map(foreign.map((s, i) => [s, fixed[i]!]));
+        filtered.kept = filtered.kept.map((s) => ({ ...s, text: splitSentences(s.text).map((t) => fixes.get(t) ?? t).join('') }));
+      }
+
       let requests: ValidatedGateDecision[] = [];
       let markNotice = '';
+      let checkMissed = false;
       if (!opts.secretReplyTo) {
         const { mark, before, rest } = takeResonanceMark(filtered.kept);
         // 共鳴判定を振った直後の描写なら、済んだ判定の行を書き写しただけなので依頼しない
@@ -737,6 +850,7 @@ export class AiDlEngine {
         const lastNarration = events.findLastIndex((e) => e.type === 'dl_narration' && e.payload.isRuleAnswer !== true);
         const alreadyRolled = events.slice(lastNarration + 1).some((e) => e.type === 'check_rolled' && e.payload.kind === 'resonance');
         if (mark && !alreadyRolled) requests = this.decisionsFromMark(mark, loaded.promptCtx);
+        checkMissed = !mark && !alreadyRolled;
         filtered.kept = requests.length > 0 ? before : rest;
         if (mark && !alreadyRolled) {
           markNotice = requests.length === 0
@@ -809,6 +923,8 @@ export class AiDlEngine {
         }),
       );
 
+      if (checkMissed) requests = await this.findMissedResonance(sessionId, opts, gatePreset);
+      if (this.disposed) return;
       for (const decision of requests) {
         this.emitCheckEventsFromGate(loaded.session, decision, loaded.members, loaded.customSkills, aiTurnId);
       }
