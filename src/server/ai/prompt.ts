@@ -271,6 +271,9 @@ export function formatEventForPrompt(ev: SessionEventRecord): string | null {
   if (ev.type === 'stop_signal') {
     return '【配慮】ストップが押されました（表現を和らげて進行）';
   }
+  if (ev.type === 'dice_rolled') {
+    return `【ダイス】${String(p.characterName ?? '')} ${String(p.formula)} 出目:[${(p.rolls as number[]).join(',')}] 合計:${String(p.total)}`;
+  }
   if (ev.type === 'gauge_changed') {
     return `【進み具合】${String(p.name)} ${String(p.before)}→${String(p.after)}（目標${String(p.goal)}${p.reached ? '、達成' : ''}）`;
   }
@@ -392,6 +395,10 @@ function formatSceneList(scenes: readonly ScenarioCatalogScene[]): string {
 // 判定がすべて終わった直後に、判定の結果で移動できたPCの場面だけを確かめる
 export function buildSceneMessages(ctx: PromptContext): ChatMessage[] {
   const pcNames = ctx.members.map((m) => m.character?.name).filter((n): n is string => Boolean(n));
+  const logs = recentPublicLogs(ctx).join('\n');
+  // 「最初に振ったときの行き先」などは場面の一覧に書かれていないため、ダイスを振ったときだけ本文も渡す
+  const diceRolled = ctx.events.findLastIndex((e) => e.type === 'dice_rolled') > ctx.events.findLastIndex((e) => e.type === 'dl_narration');
+  const body = diceRolled ? scenarioBodyFor(ctx, pcScenes(ctx).label, logs, 3600) : '';
   return [
     {
       role: 'system',
@@ -403,15 +410,17 @@ export function buildSceneMessages(ctx: PromptContext): ChatMessage[] {
 決め方:
 - 現在の場面: ${pcScenes(ctx).label}
 - 別の場所へ移る行動を宣言し、そのための判定に成功したPCは移動先。失敗したPCは現在の場面のまま
-- 移動を宣言していないPCは現在の場面のまま。ただし、移動できたPCの宣言で一緒に移動するとされたPCは同じ移動先
+- 【ダイス】で移るとき以外、移動を宣言していないPCは現在の場面のまま。ただし、移動できたPCの宣言で一緒に移動するとされたPCは同じ移動先
 - 調べる、聞く、話すなど、その場でする行動では移動しない
+- 最後の【DL】より後に【ダイス】があり、シナリオで出目ごとに行き先が決まっていれば、出目に合う場面。シナリオに「振った人だけが移る」と書かれていなければ、振った人と同じ場面にいたPCは、宣言していなくても全員同じ移動先にする
+- 最初に振ったときなど、出目に関係なく行き先が決まっている場合は、出目よりその行き先を優先する。現在の場面が導入なら、シナリオ本文で導入の直後に描写される場面へ移る
 
 場面の一覧（この名前だけを使う）:
-${formatSceneList(ctx.scenes)}`,
+${formatSceneList(ctx.scenes)}${body ? `\n\n## シナリオ本文\n${body}` : ''}`,
     },
     {
       role: 'user',
-      content: `${recentPublicLogs(ctx).join('\n')}\n\n各PCがいまいる場面のJSONオブジェクトだけを出力してください。`,
+      content: `${logs}\n\n各PCがいまいる場面のJSONオブジェクトだけを出力してください。`,
     },
   ];
 }
@@ -433,6 +442,39 @@ export function currentGauges(events: readonly SessionEventRecord[]): Gauge[] {
   const byName = new Map<string, Gauge>();
   for (const ev of events) if (ev.type === 'gauge_changed') byName.set(String(ev.payload.name), ev.payload as unknown as Gauge);
   return [...byName.values()];
+}
+
+// gateはPLの行動しか見ないため、描写が自分で共鳴判定の場面まで進むと判定が抜ける（spec.md 6.6節）
+export function buildResonanceMessages(
+  ctx: PromptContext,
+  candidates: ReadonlyArray<{ mark: { raw: string }; context: string; done: boolean }>,
+): ChatMessage[] {
+  const recentLogs = recentPublicLogs(ctx);
+  return [
+    {
+      role: 'system',
+      content: `あなたは『エモクロアTRPG』の共鳴判定係です。描写は書きません。
+会話の最後の【DL】の描写で、シナリオに共鳴判定が指定された場面にPCが着いたかを、次のJSONオブジェクトだけで答えます。前後に説明やコードフェンスを付けません。
+
+{"situation":"最後の【DL】でPCがいる場所と、目の前にいるもの",${ctx.scenes.length > 0 ? '"scene":"場面名",' : ''}"line":番号}
+
+決め方:
+- line には、いま振るべき共鳴判定の番号を一覧から選ぶ。なければ 0
+- 指定の直前に書かれた出来事が、描写でもう起きていれば選ぶ。これから起きることや、別の部屋の指定は選ばない
+- 「判定済み」の指定は、PCがその場所を出て入り直し、シナリオがもう一度判定を求めているときだけ選ぶ
+- 同じ内容の指定が複数あれば、いまの状況に合う方を選ぶ
+${ctx.scenes.length > 0 ? `- scene には、最後の【DL】でPCがいる場面を次の名前から選ぶ\n${formatSceneList(ctx.scenes)}\n` : ''}
+## 共鳴判定の一覧
+${candidates.map((c, i) => `${i + 1}. ${c.done ? '（判定済み）' : ''}${c.mark.raw}\n   直前の文: ${c.context}`).join('\n')}
+
+## シナリオ本文
+${scenarioBodyFor(ctx, pcScenes(ctx).label, recentLogs.slice(-4).join('\n'), 3000)}`,
+    },
+    {
+      role: 'user',
+      content: `${recentLogs.join('\n')}\n\n現在の場面: ${pcScenes(ctx).label}\n\nいま振るべき共鳴判定のJSONオブジェクトだけを出力してください。`,
+    },
+  ];
 }
 
 // 数えさせないと、シナリオの終了条件に届いたかを誰も判断できず、同じ展開をくり返す（spec.md 6.7節）
@@ -489,6 +531,16 @@ export function formatGaugeDirective(events: readonly SessionEventRecord[]): str
     : `【進み具合・最優先】「${g.name}」が${g.goal}に届き、この場面の条件を満たした。同じ判定や頼みごとをくり返さず、シナリオで条件を満たしたときに進むと書かれている展開を、いま描写する。`;
 }
 
+// 出力の直前に置かないと、出目と違う部屋を描写する
+function formatDiceDirective(ctx: PromptContext, currentScene: string): string {
+  const { events } = ctx;
+  const last = events.findLastIndex((e) => e.type === 'dl_narration' && e.payload.isRuleAnswer !== true);
+  const dice = events.slice(last + 1).findLast((e) => e.type === 'dice_rolled');
+  if (!dice) return '';
+  const note = ctx.scenes.find((s) => s.name === currentScene)?.note;
+  return `【ダイスの結果・最優先】${formatEventForPrompt(dice)}。振ったあとにPCがいる場面は「${currentScene}」${note ? `（${note}）` : ''}。移動先としてこの場面だけを描写し、ほかの部屋の景色や人物を出さない。`;
+}
+
 export function buildGateMessages(ctx: PromptContext, target?: string): ChatMessage[] {
   const pcNames = ctx.members.map((m) => m.character?.name).filter((n): n is string => Boolean(n));
   const npcNames = ctx.npcs.map((n) => n.name);
@@ -524,13 +576,15 @@ ${formatSceneList(ctx.scenes)}
 {${sceneKey}"check":"opposed","a":{"name":"PCまたはNPC名","skill":"技能名"},"b":{"name":"PCまたはNPC名","skill":"技能名"},"defender":"b"}
 {${sceneKey}"check":"resonance","targets":["PC名"],"strength":5,"increase":1,"emotion":"感情名"}
 {${sceneKey}"check":"possession","target":"PC名","strength":5,"emotion":"感情名"}
+{${sceneKey}"check":"dice","character":"PC名","count":1,"sides":6}
 
 決め方:
 1. PLの行動でシナリオの場面に入り、その場面に共鳴判定が指定されていれば resonance。値はシナリオの指定どおり、targets はその場にいる共鳴者全員
 2. 怪異が憑依を試みる場面が指定されていれば possession
 3. 攻撃と回避、説得と看破、逃げと追跡など、人物同士の勝敗を争う場合は opposed（defender は守備側 "a" / "b" / なし "none"）
 4. シナリオで判定が指定されている行動、または結果が不確かな行動（探す、調べる、聞き耳を立てる、説得する、隠れる、追いかけるなど）は skill。技能はPCが持つものか同じ系統のベース技能を選ぶ
-5. 簡単な行動、見回せば誰でも分かること、会話や質問だけの発言は none
+5. サイコロを振ると宣言し、シナリオで「1D6を振る」のように出目で行き先や結果が決まる行動は dice（count は個数、sides は面の数）。ほかの行動には使わない
+6. 簡単な行動、見回せば誰でも分かること、会話や質問だけの発言は none
 ${sceneRule}
 注意:
 - 使えるPC名: ${pcNames.join('、') || 'なし'}
@@ -582,7 +636,8 @@ export function buildNarrationMessages(ctx: PromptContext): ChatMessage[] {
   const rulesBlock = `## ルールの要点
 - 判定の要否とダイスはサーバーが処理するため、自分でダイスを振らず、判定値も計算しない
 - 直前の【判定結果】がある場合は、その結果に沿った描写だけを行う
-- シナリオ本文の「★共鳴判定(強度…)」まで描写が進んだら、その行だけを最後の区切りに書いて止める。サーバーが画面から除き、判定を依頼する。成功・失敗の描写は書かない
+- 直前の【ダイス】がある場合は、シナリオでその出目に決められた結果を描写する。【ダイス】がなければ、サイコロの出目や行き先を決めない
+- シナリオ本文の「共鳴判定（強度…）」の行（★が付くこともある）まで描写が進んだら、その行だけを最後の区切りに書いて止める。サーバーが画面から除き、判定を依頼する。成功・失敗の描写は書かない
 - それ以外の、※や▼の行、技能名、強度など、DL向けの指示は描写に書かない
 - 前回の【DL】のあとに行動宣言が複数ある場合は、全員分の結果を描写する
 - 直近のログの【DL】と同じセリフ、仕草、展開をくり返さない。毎回、新しい情報か変化を1つ以上入れて場面を先へ進める
@@ -671,6 +726,11 @@ export function buildNarrationMessages(ctx: PromptContext): ChatMessage[] {
   }
   if (ctx.round && !ctx.secretReplyTo) {
     directives.push(formatRoundDirective(ctx.round));
+  }
+  const diceDirective = ctx.secretReplyTo ? '' : formatDiceDirective(ctx, currentScene);
+  if (diceDirective) directives.push(diceDirective);
+  if (split && !ctx.secretReplyTo) {
+    directives.push(`【PCの居場所・最優先】${currentScene}。別の場面にいるPCを、合流したり同じ場所にいたりするように書かない`);
   }
   const gaugeDirective = ctx.secretReplyTo ? '' : formatGaugeDirective(ctx.events);
   if (gaugeDirective) directives.push(gaugeDirective);

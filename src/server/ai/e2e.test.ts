@@ -624,6 +624,94 @@ test('AI-DL E2E: チャット送信でAI-DLへ渡り、生成中は受け付け�
   assert.equal((afterMark.pendingChecks as JsonObj[]).length, 0);
   assert.doesNotMatch(JSON.stringify((afterMark.events as JsonObj[]).filter((e) => e.type === 'dl_narration')), /強度/);
 
+  // サイコロの出目はサーバーが決め、場面を確かめてから描写する。描写が共鳴判定の場面へ進んだら、行の書き写しがなくても依頼する
+  const { scenario_id: roomScenarioId } = app.db.prepare('SELECT scenario_id FROM sessions WHERE id = ?').get(roomId) as { scenario_id: string };
+  const { body: oldBody } = app.db.prepare('SELECT body FROM scenarios WHERE id = ?').get(roomScenarioId) as { body: string };
+  app.db.prepare('UPDATE scenarios SET body = ? WHERE id = ?').run('紙の像がある。\n共鳴判定（強度6／上昇1）共鳴感情：孤独（傷）', roomScenarioId);
+  mock.setHandler((body) => {
+    const user = String((body.messages as JsonObj[]).at(-1)?.content ?? '');
+    if (user.includes('いま振るべき共鳴判定')) return { content: '{"situation":"像の前","line":1}' };
+    if (user.includes('判定のJSON')) return { content: '{"check":"dice","character":"佐倉 遥","count":1,"sides":6}' };
+    if (user.includes('いまいる場面')) return { content: '{"scenes":{}}' };
+    return { content: '{"segments":[{"speaker":"narration","text":"紙の像の前に着いた。"}]}' };
+  });
+  pl1Ws.send({ type: 'chat', kind: 'action', text: 'サイコロを振る' });
+  pl1Ws.send({ type: 'proceed' });
+  const arrived = (await hostWs.next((m) => hasText(m, '紙の像の前に着いた。') && ((m.snapshot as JsonObj).pendingChecks as JsonObj[]).length > 0)).snapshot as JsonObj;
+  const dicePayload = (arrived.events as JsonObj[]).find((e) => e.type === 'dice_rolled')!.payload as { formula: string; total: number };
+  assert.equal(dicePayload.formula, '1D6');
+  assert.ok(dicePayload.total >= 1 && dicePayload.total <= 6);
+  const missed = arrived.pendingChecks as JsonObj[];
+  assert.deepEqual(missed.map((c) => [c.kind, c.strength, c.emotion]), [['resonance', 6, '孤独']]);
+  await waitIdle();
+  assert.match(JSON.stringify(mock.requests.at(-2)), /【ダイス】佐倉 遥 1D6 出目/);
+  // 出目に関係なく行き先が決まる場面を見分けられるよう、場面の確認にシナリオ本文も渡す
+  assert.match(JSON.stringify(mock.requests.at(-3)), /いまいる場面/);
+  assert.match(JSON.stringify(mock.requests.at(-3)), /紙の像がある。/);
+  // 同じ場面にいる間は、LLMが同じ指定を選んでも2回は依頼しない
+  pl1Ws.send({ type: 'roll_check', checkId: missed[0]!.checkId });
+  await sleep(300);
+  await waitIdle();
+  pl1Ws.send({ type: 'chat', kind: 'action', text: 'もう一度振る' });
+  pl1Ws.send({ type: 'proceed' });
+  await sleep(500);
+  await waitIdle();
+  assert.match(JSON.stringify(mock.requests.at(-1)), /（判定済み）/);
+  assert.equal(((await api(baseUrl, `/api/rooms/${roomId}/state`, { token: hostToken })).data.pendingChecks as JsonObj[]).length, 0);
+  app.db.prepare('UPDATE scenarios SET body = ? WHERE id = ?').run(oldBody, roomScenarioId);
+
+  // サイコロで移るときは、LLMが振った人だけを動かしても、同じ場面にいたPCが一緒に移る
+  hostWs.send({ type: 'set_scene', characterId: char2, sceneTitle: '右の部屋' });
+  await pl2Ws.next((m) => m.type === 'snapshot' && ((m.snapshot as JsonObj).session as JsonObj).sceneTitle === '右の部屋');
+  mock.setHandler((body) => {
+    const user = String((body.messages as JsonObj[]).at(-1)?.content ?? '');
+    if (user.includes('判定のJSON')) return { content: '{"check":"dice","character":"佐倉 遥","count":1,"sides":6}' };
+    if (user.includes('いまいる場面')) return { content: '{"scenes":{"佐倉 遥":"廊下","黒田 誠":"右の部屋"}}' };
+    return { content: '{"segments":[{"speaker":"narration","text":"床が回った。"}]}' };
+  });
+  pl1Ws.send({ type: 'chat', kind: 'action', text: 'サイコロで移る' });
+  pl1Ws.send({ type: 'proceed' });
+  await hostWs.next((m) => hasText(m, '床が回った。'));
+  await waitIdle();
+  assert.deepEqual([await sceneOf(pl1Token), await sceneOf(pl2Token)], ['廊下', '廊下']);
+  hostWs.send({ type: 'set_scene', characterId: char1, sceneTitle: '右の部屋' });
+  await pl1Ws.next((m) => m.type === 'snapshot' && ((m.snapshot as JsonObj).session as JsonObj).sceneTitle === '右の部屋');
+
+  // 直近の描写を写した描写は1回だけ書き直させ、それでも写していたら同じ文を除く
+  const longText = '石像の腕がゆっくりと持ち上がり、床に長い影が伸びる。紙の帯が足首に絡みつき、石の表面に細かなひびが走る。';
+  let retryText = '';
+  mock.setHandler((body) => {
+    const user = String((body.messages as JsonObj[]).at(-1)?.content ?? '');
+    if (user.includes('判定のJSON')) return { content: '{"check":"none"}' };
+    const text = user.includes('【修正指示】') ? retryText : longText;
+    return { content: JSON.stringify({ segments: [{ speaker: 'narration', text }] }) };
+  });
+  const act = async (text: string, expected: string) => {
+    pl1Ws.send({ type: 'chat', kind: 'action', text });
+    pl1Ws.send({ type: 'proceed' });
+    const snap = await hostWs.next((m) => hasText(m, expected));
+    await waitIdle();
+    return JSON.stringify(((snap.snapshot as JsonObj).events as JsonObj[]).findLast((e) => e.type === 'dl_narration')!.payload);
+  };
+  await act('石像を見る', '石像の腕');
+  retryText = '石像が一歩だけ後ろへ下がった。';
+  assert.doesNotMatch(await act('石像を押す', '一歩だけ後ろへ'), /石像の腕/);
+  assert.equal(mock.requests.at(-1)!.tools, undefined);
+  retryText = `${longText}床板が抜けた。`;
+  assert.doesNotMatch(await act('石像を蹴る', '床板が抜けた。'), /石像の腕/);
+
+  // 外国語が混ざった文だけを直して表示する。直せない答えなら元の文を残す
+  let fixedLine = '石像が前へ進む。';
+  mock.setHandler((body) => {
+    const [system, user] = (body.messages as JsonObj[]).map((m) => String(m.content));
+    if (system!.includes('校正係')) return { content: JSON.stringify({ lines: [fixedLine] }) };
+    if (user!.includes('判定のJSON')) return { content: '{"check":"none"}' };
+    return { content: '{"segments":[{"speaker":"narration","text":"灯が揺れた。石像が towards 進む。"}]}' };
+  });
+  assert.match(await act('灯を見る', '灯が揺れた。'), /"灯が揺れた。石像が前へ進む。"/);
+  fixedLine = '石像が forward 進む。';
+  assert.match(await act('灯を消す', 'towards'), /"灯が揺れた。石像が towards 進む。"/);
+
   // ホストだけがPCごとに場面を変えられる
   pl1Ws.send({ type: 'set_scene', characterId: char2, sceneTitle: '左の部屋' });
   assert.match(String((await pl1Ws.next((m) => m.type === 'error')).message), /ホスト/);
@@ -709,7 +797,12 @@ test('AI-DL E2E: チャット送信でAI-DLへ渡り、生成中は受け付け�
   await pl1Ws.next((m) => m.type === 'snapshot' && ((m.snapshot as JsonObj).pendingEchoes as JsonObj[]).length === 1);
   await sleep(200);
   assert.equal(mock.requests.length, beforeRoll);
+  // ホストが依頼した判定は、「進める」が押されるまで描写しない
   pl1Ws.send({ type: 'decline_echo', checkId: pendingId });
+  await pl1Ws.next((m) => m.type === 'snapshot' && ((m.snapshot as JsonObj).pendingEchoes as JsonObj[]).length === 0 && (m.snapshot as JsonObj).canProceed === true);
+  await sleep(200);
+  assert.equal(mock.requests.length, beforeRoll);
+  pl1Ws.send({ type: 'proceed' });
   await pl1Ws.next((m) => hasText(m, '判定後の描写です。'));
   await waitIdle();
 

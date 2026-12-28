@@ -112,6 +112,8 @@ export interface RebuiltSessionState {
   round: RoundView | null;
   revealedHandouts: RevealedHandoutView[];
   declarations: string[];
+  aiCheckRequested: boolean; // 最後の描写より後に、AI-DLが判定を依頼した
+  checkRolled: boolean; // 最後の描写より後に、誰かが判定を振った
   sceneTitle: string; // 最後に切り替わった場面。PCを持たない人の画面に使う
   charScenes: Record<string, string>;
   activeSpeaker: string | null;
@@ -432,6 +434,8 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
   moveTo(sessionRow.scene_title);
   let activeSpeaker: string | null = null;
   let stopped = false;
+  let aiCheckRequested = false;
+  let checkRolled = false;
   let lastSeq = 0;
 
   for (const ev of events) {
@@ -447,6 +451,8 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
       // \u30eb\u30fc\u30eb\u8cea\u554f\u3078\u306e\u56de\u7b54\u306f\u9032\u884c\u4e2d\u306e\u884c\u52d5\u5ba3\u8a00\u3084\u767a\u8a71\u8005\u3092\u5909\u3048\u306a\u3044
     } else if (ev.type === 'dl_narration') {
       declaredSet.clear();
+      aiCheckRequested = false;
+      checkRolled = false;
       pendingEchoes.clear();
       if (round && currentTurnId(round.state) === null) round.state = advanceRound(round.state);
       stopped = false;
@@ -462,6 +468,8 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
     } else if (ev.type === 'stop_signal') {
       stopped = true;
     } else if (ev.type === 'check_requested' && typeof p.checkId === 'string') {
+      // 憑依判定に続く抵抗判定は、元の判定を依頼した側に合わせる
+      if (!p.byHost && !p.relatedCheckId) aiCheckRequested = true;
       pendingMap.set(p.checkId, {
         ...(p as unknown as Omit<PendingCheck, 'seq'>),
         seq: ev.seq,
@@ -531,6 +539,7 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
         seq: ev.seq,
       });
     } else if (ev.type === 'check_rolled' && typeof p.checkId === 'string') {
+      checkRolled = true;
       const rolledCheck = pendingMap.get(p.checkId);
       pendingMap.delete(p.checkId);
       dropEchoesOf(p.characterId);
@@ -659,6 +668,8 @@ export function rebuildSessionState(db: DatabaseSync, sessionId: string): Rebuil
     round,
     revealedHandouts,
     declarations: [...declaredSet],
+    aiCheckRequested,
+    checkRolled,
     sceneTitle,
     charScenes,
     activeSpeaker,

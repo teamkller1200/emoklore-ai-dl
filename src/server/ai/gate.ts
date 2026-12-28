@@ -1,9 +1,9 @@
 import { findEmotion, getSkillCatalog, rollFormula } from '../../rules/index.ts';
 import type { Rng, SkillDef } from '../../rules/index.ts';
 import { requestChatCompletion, type ChatMessage } from './client.ts';
-import { parseJsonRelaxed } from './parser.ts';
+import { findForeign, parseJsonRelaxed, type ResonanceMark } from './parser.ts';
 import type { LlmRuntimeConfig } from './presets.ts';
-import { buildGateMessages, buildProgressMessages, buildSceneMessages, type Gauge, type PromptContext } from './prompt.ts';
+import { buildGateMessages, buildProgressMessages, buildResonanceMessages, buildSceneMessages, type Gauge, type PromptContext } from './prompt.ts';
 
 export interface GatePcInfo {
   playerId: string;
@@ -46,7 +46,8 @@ export type ValidatedGateDecision =
       a: { isPc: boolean; pc?: GatePcInfo; npcName?: string; skillId: string; skillName: string; specialty?: string };
       b: { isPc: boolean; pc?: GatePcInfo; npcName?: string; skillId: string; skillName: string; specialty?: string };
       defender: 'a' | 'b' | 'none';
-    };
+    }
+  | { check: 'dice'; target: GatePcInfo; count: number; sides: number };
 
 function normalizeName(s: string): string {
   return s.replace(/[＊*〈〉<>★［］\[\]\s　]/g, '').trim();
@@ -130,6 +131,17 @@ export function validateGateDecision(
         requiredSuccesses,
       },
     };
+  }
+
+  if (check === 'dice') {
+    const target = findPc(typeof obj.character === 'string' ? obj.character : '', ctx.pcs);
+    if (!target) return { ok: false, error: `対象PCが存在しません: ${String(obj.character)}` };
+    const count = Number(obj.count ?? 1);
+    const sides = Number(obj.sides ?? 6);
+    if (!Number.isInteger(count) || count < 1 || count > 10 || !Number.isInteger(sides) || sides < 2 || sides > 100) {
+      return { ok: false, error: `count は1〜10、sides は2〜100の整数にしてください: ${String(obj.count)}D${String(obj.sides)}` };
+    }
+    return { ok: true, decision: { check: 'dice', target, count, sides } };
   }
 
   if (check === 'resonance') {
@@ -233,6 +245,7 @@ export function parseMoves(
   const result = new Map<string, string>();
   const obj = raw as { check?: unknown; scenes?: unknown; move?: { pcs?: unknown; to?: unknown; after_check?: unknown } | null } | null;
   const move = obj?.move;
+  if (obj?.check === 'dice') return result; // 行き先は出目で決まるので、振ったあとの場面確認で移す
   // 判定に成功しないと入れない場所へは、判定のあとの場面確認で移す
   if (move?.after_check === true && obj?.check !== 'none') return result;
   const pairs: Array<[unknown, unknown]> = Array.isArray(move?.pcs)
@@ -271,6 +284,68 @@ export async function runSceneCheck(config: LlmRuntimeConfig, promptCtx: PromptC
     // 場面が変わらないだけなので描写へ進む。接続の失敗は続く描写のリクエストで通知される
     return new Map();
   }
+}
+
+// 外国語が混ざった文だけを日本語に直させる。直せなかった文は元のまま返す
+export async function runForeignFix(config: LlmRuntimeConfig, sentences: readonly string[], known: string): Promise<string[]> {
+  const result = [...sentences];
+  // 同じ聞き方では同じ答えになるため、2回目は描写と同じtemperatureで聞く
+  for (const attempt of [withoutRandomness(config), config]) {
+    const rest = result.flatMap((s, i) => (findForeign(s, known).length > 0 ? [i] : []));
+    if (rest.length === 0) break;
+    try {
+      const res = await requestChatCompletion(attempt, {
+        messages: [
+          {
+            role: 'system',
+            content: `あなたは日本語の校正係です。小説の文に混ざった中国語、英語、韓国語などの外国語を、前後に合う自然な日本語に直します。ほかの部分、かぎかっこ、人名は変えません。説明を足しません。
+例: 「谨慎な頼み方」→「慎重な頼み方」、「待機或者是服従だ」→「待機、または服従だ」、「石 against 紙！」→「石 対 紙！」、「床をDraggingしている」→「床を引きずっている」
+次のJSONオブジェクトだけで、番号の順に全部の文を答えます。
+{"lines":["直した文1","直した文2"]}`,
+          },
+          {
+            role: 'user',
+            content: rest.map((i, n) => `${n + 1}. ${result[i]!.trim()}（直す語: ${[...new Set(findForeign(result[i]!, known))].join('、')}）`).join('\n'),
+          },
+        ],
+        maxTokens: 800,
+        timeoutMs: 30_000,
+      });
+      const { lines } = (parseJsonRelaxed(res.content) ?? {}) as { lines?: unknown };
+      if (!Array.isArray(lines) || lines.length !== rest.length) continue;
+      rest.forEach((i, n) => {
+        const before = result[i]!.trim();
+        const after = typeof lines[n] === 'string' ? lines[n].trim().replace(/^\d+\. /, '') : '';
+        const size = after.length / before.length;
+        const brackets = (t: string): string => t.replace(/[^「」『』]/g, '');
+        // 要約や説明に変わった答えと、かぎかっこが消えた答えは使わない
+        if (size < 0.5 || size > 1.8 || brackets(before) !== brackets(after) || findForeign(after, known).length > 0) return;
+        result[i] = result[i]!.replace(before, () => after);
+      });
+    } catch {
+      // 描写は読めるので、直せなくても元の文で進める
+      break;
+    }
+  }
+  return result;
+}
+
+// 描写が共鳴判定の指定された場面まで進んだかを確かめ、その指定を返す。失敗したら投げる
+export async function runResonanceCheck(
+  config: LlmRuntimeConfig,
+  promptCtx: PromptContext,
+  candidates: ReadonlyArray<{ mark: ResonanceMark; context: string; done: boolean }>,
+): Promise<{ mark: ResonanceMark; scene: string | null } | null> {
+  const res = await requestChatCompletion(withoutRandomness(config), {
+    messages: buildResonanceMessages(promptCtx, candidates),
+    maxTokens: 200,
+    timeoutMs: 30_000,
+  });
+  const answer = parseJsonRelaxed(res.content) as { line?: unknown; scene?: unknown } | null;
+  const line = Number(answer?.line);
+  if (!Number.isInteger(line)) throw new Error('応答を読み取れませんでした');
+  const mark = candidates[line - 1]?.mark;
+  return mark ? { mark, scene: promptCtx.scenes.find((s) => s.name === answer?.scene)?.name ?? null } : null;
 }
 
 // 進行係の答えから、数え方を読む。形が合わない答えは無視する

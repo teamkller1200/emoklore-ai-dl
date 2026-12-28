@@ -8,6 +8,9 @@ import { advanceGauge, parseGauge, parseMoves, validateGateDecision, type GateVa
 import {
   detectSecretLeak,
   filterPcSegments,
+  findForeign,
+  findRepeats,
+  listResonanceMarks,
   parseNarrationOutput,
   stripTtsTags,
   takeResonanceMark,
@@ -69,6 +72,35 @@ test('APIキー暗号化・復号・末尾4文字マスク', () => {
   assert.equal(maskLast4(''), '');
   assert.equal(encryptSecret(db, ''), '');
   db.close();
+});
+
+test('findRepeats: 直近の描写の写しを見つけ、同じ文だけを除く', () => {
+  const past = ['【DL】石像の腕がゆっくりと持ち上がり、床に長い影が伸びる。 番人「なんだと！？ 石像の足が動かないではないか！」 紙の帯が足首に絡みつき、石の表面に細かなひびが走る。'];
+  const copied = [
+    { speaker: 'narration', text: '扉が開いた。石像の腕がゆっくりと持ち上がり、床に長い影が伸びる。\n\n紙の帯が足首に絡みつき、石の表面に細かなひびが走る。' },
+    { speaker: 'npc:番人', text: '「なんだと！？ 石像の足が動かないではないか！」' },
+  ];
+  assert.deepEqual(findRepeats(copied, past), {
+    repeated: true,
+    rest: [{ speaker: 'narration', text: '扉が開いた。' }, { speaker: 'npc:番人', text: '「なんだと！？」' }],
+  });
+  assert.equal(findRepeats(copied, []).repeated, false);
+  // 除いた文にかぎかっこの片方があっても、残った文のかっこは対になる
+  const quoted = { speaker: 'npc:番人', text: `「${copied[0]!.text.slice(6)}下がれ！」` };
+  assert.deepEqual(findRepeats([quoted], past).rest, [{ speaker: 'npc:番人', text: '下がれ！' }]);
+  // 決まり文句が1つ重なるだけなら、くり返しとして扱わない
+  const fresh = [copied[1]!, { speaker: 'narration', text: '天井の板が外れ、縄ばしごが目の前まで降りてきた。上から誰かが手招きをしている。' }];
+  assert.deepEqual(findRepeats(fresh, past), { repeated: false, rest: fresh });
+  // 写しが半分未満でも、40文字以上あれば除く
+  const long = { speaker: 'narration', text: '天井の板が外れ、縄ばしごが目の前まで降りてきた。上から誰かが手招きをしている。足元では水が少しずつ増え、靴の先を濡らし始めた。' };
+  assert.deepEqual(findRepeats([{ speaker: 'narration', text: copied[0]!.text.slice(6) }, long], past), { repeated: false, rest: [long] });
+});
+
+test('findForeign: 日本語の文に混ざった外国語だけを見つける', () => {
+  assert.deepEqual(findForeign('紙の帯が石像を towards して、STONE が砕けた。', ''), ['towards', 'STONE']);
+  assert.deepEqual(findForeign('前足で轻く押した。待機或者是し従だ。伏せ던クマ。', ''), ['轻', '或者', '던']);
+  // 略語、シナリオやPLの発言に出た語、日本語の漢字と記号は外国語として扱わない
+  assert.deepEqual(findForeign('HPが2減った。「hello」と彼が言う。那覇の海で、來客を頬杖で待つ……★①〜', 'Hello, world'), []);
 });
 
 test('parseNarrationOutput・stripTtsTags・filterPcSegments・detectSecretLeak', () => {
@@ -266,6 +298,25 @@ test('takeResonanceMark は書き写された共鳴判定の行を除き、強�
   }
   const plain = [n('共鳴判定の直後、胸の奥が熱くなる。'), npc];
   assert.deepEqual(takeResonanceMark(plain), { mark: null, before: plain, rest: plain });
+});
+
+test('listResonanceMarks はシナリオ本文の共鳴判定の指定だけを、直前の文と一緒に返す', () => {
+  const marks = listResonanceMarks('紙の像がある。\n共鳴判定（強度 6/ 上昇 1）共鳴感情：好奇心（欲望）\n共鳴判定終了後\n像が動く。\n★共鳴判定(強度4／上昇1)\n感情：孤独(傷)\n共鳴判定（強度3）\n感情の指定なし');
+  assert.deepEqual(marks.map((m) => [m.mark.strength, m.mark.emotions]), [[6, ['好奇心']], [4, ['孤独']]]);
+  assert.equal(marks[0]!.context, '紙の像がある。');
+});
+
+test('gateの dice は個数と面の数を検証し、振る前の移動先を無視する', () => {
+  const pcs = [{ playerId: 'p1', characterId: 'c1', characterName: '佐倉 遥' }];
+  const raw = { check: 'dice', character: '佐倉 遥', count: 1, sides: 6, move: { pcs: ['佐倉 遥'], to: '森', after_check: false } };
+  const ctx: GateValidationContext = { pcs, npcs: [], customSkills: [] };
+  assert.deepEqual(validateGateDecision(raw, ctx), { ok: true, decision: { check: 'dice', target: pcs[0], count: 1, sides: 6 } });
+  assert.equal(parseMoves(raw, [{ name: '森' }], pcs).size, 0);
+  for (const bad of [{ count: 0 }, { count: 11 }, { sides: 1 }, { sides: 'x' }, { character: 'だれか' }]) {
+    assert.equal(validateGateDecision({ ...raw, ...bad }, ctx).ok, false);
+  }
+  const dice = { check: 'dice', target: pcs[0]!, count: 1, sides: 6 } as const;
+  assert.deepEqual(dedupeDecisions([dice, dice]), [dice]);
 });
 
 test('dedupeDecisions は宣言者ごとに重複した共鳴判定とPC同士の対抗判定をまとめる', () => {

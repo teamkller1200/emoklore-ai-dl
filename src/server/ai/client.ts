@@ -343,7 +343,7 @@ export async function testLlmConnection(config: LlmRuntimeConfig): Promise<Conne
     } catch {
       parsed = null;
     }
-    const validChecks = ['none', 'skill', 'opposed', 'resonance', 'possession'];
+    const validChecks = ['none', 'skill', 'opposed', 'resonance', 'possession', 'dice'];
     const ok = Boolean(parsed && typeof parsed.check === 'string' && validChecks.includes(parsed.check));
     gate = {
       ok,

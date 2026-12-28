@@ -48,6 +48,7 @@ function rewindLabel({ type, payload: p }: SessionEvent): string | null {
   if (type === 'dl_secret') return `秘密（${String(p.targetPlayerName ?? '')}へ）: ${String(p.text ?? '')}`;
   if (type === 'stat_adjusted') return `数値の修正: ${who}`;
   if (type === 'scene_changed') return `場面の変更: ${String(p.sceneTitle ?? '')}`;
+  if (type === 'dice_rolled') return `ダイス: ${who} ${String(p.formula)} → ${String(p.total)}`;
   if (type === 'gauge_changed') return `進み具合: ${String(p.name)} ${String(p.after)}/${String(p.goal)}`;
   if (type === 'handout_revealed') return `情報公開: ${String(p.title ?? '')}`;
   if (type === 'round_started') return 'ラウンド進行の開始';
@@ -377,11 +378,6 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
     round.state.participants.every((p) => p.state === 'active' || p.state === 'reaction_focus');
   const hasPending = snapshot.pendingChecks.length > 0 || snapshot.pendingEchoes.length > 0;
   const waitingChecks = snapshot.aiConfig.aiDlEnabled && chatKind === 'action' && hasPending;
-  const canProceed =
-    snapshot.aiConfig.aiDlEnabled &&
-    snapshot.session.state === 'playing' &&
-    !hasPending &&
-    snapshot.members.some((m) => m.declared);
   const turnBlocked = round !== null && chatKind === 'action' && !isMyTurn;
   const unusedEchoes = selfChar?.echoes.filter((e) => !e.used) ?? [];
   // 選んだ残響を使い終わったら、残っているうち最も古いものに戻す
@@ -637,6 +633,14 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
       );
     }
 
+    if (ev.type === 'dice_rolled') {
+      return (
+        <div key={ev.id} className="handout-card">
+          {String(p.characterName)}が{String(p.formula)}を振った: {(p.rolls as number[]).join('、')}
+        </div>
+      );
+    }
+
     if (ev.type === 'gauge_changed') {
       return (
         <div key={ev.id} className="handout-card">
@@ -719,6 +723,11 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
           </svg>
           読み上げ: {speechOn ? 'オン' : 'オフ'}
         </button>
+        {speechOn && (
+          <button className="btn" type="button" disabled={!speaking} title="いまの描写の残りの読み上げを飛ばします（自分の画面だけ）" onClick={player.skip}>
+            音声をスキップ
+          </button>
+        )}
         {speechOn && speaking && speechBlocked && (
           <span role="status" style={{ fontSize: 13, color: 'var(--gold)' }}>画面を押すと読み上げが始まります</span>
         )}
@@ -1114,7 +1123,7 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                   disabled={snapshot.aiStatus.busy}
                 />
                 <button className="btn btn-white" type="submit" style={{ padding: '0 22px' }} disabled={snapshot.aiStatus.busy || turnBlocked || waitingChecks}>送る</button>
-                {canProceed && (
+                {snapshot.canProceed && (
                   <button className="btn btn-gold" type="button" disabled={snapshot.aiStatus.busy} onClick={() => send({ type: 'proceed' })}>
                     進める
                   </button>
@@ -1129,7 +1138,7 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
                     : turnBlocked
                     ? turnName ? `いまは${turnName}の手番です。行動宣言は自分の手番に送れます。` : '全員の手番が終わりました。DLの描写を待っています。'
                     : round && chatKind === 'action'
-                    ? 'あなたの手番です。行動宣言を送ると手番が終わります。'
+                    ? `あなたの手番です。行動宣言を送ると手番が終わります。${snapshot.aiConfig.aiDlEnabled ? '全員の手番が終わるか、誰かが「進める」を押すと、AI-DLが描写します。' : ''}`
                     : snapshot.aiConfig.aiDlEnabled && chatKind === 'action'
                     ? `行動宣言 ${snapshot.declarationCount}/${snapshot.declarationTargetCount}人 ／ 全員そろうか、誰かが「進める」を押すと、AI-DLが描写します（ボイスチャットの会話は届きません）`
                     : snapshot.aiConfig.aiDlEnabled

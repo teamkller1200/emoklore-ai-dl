@@ -22,5 +22,6 @@
     "src/rules/emotions.ts",
     "src/rules/character.ts",
     "src/rules/ccfolia.ts"
-  ]
+  ],
+  "exclude": ["src/client/**/*.test.ts"]
 }
