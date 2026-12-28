@@ -9,6 +9,7 @@ export interface SpeechPlayer {
 // 届いた音声を1つずつ順に再生する。onChange には再生中の音声（なければ null）を渡す
 export function createSpeechPlayer(onChange: (clip: SpeechClip | null) => void, onBlocked: (blocked: boolean) => void): SpeechPlayer {
   const audio = new Audio();
+  audio.defaultPlaybackRate = 1.25; // playbackRate はsrcを替えるたびにこの値へ戻る
   let queue: SpeechClip[] = [];
   let current: SpeechClip | null = null;
   let on = true;
