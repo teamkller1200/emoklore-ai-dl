@@ -2,6 +2,7 @@ import type { SpeechClip } from './api.ts';
 
 export interface SpeechPlayer {
   play: (clip: SpeechClip) => void;
+  skip: () => void;
   keep: (isCurrent: (clip: SpeechClip) => boolean) => void;
   configure: (on: boolean, volume: number) => void;
 }
@@ -13,6 +14,7 @@ export function createSpeechPlayer(onChange: (clip: SpeechClip | null) => void, 
   let queue: SpeechClip[] = [];
   let current: SpeechClip | null = null;
   let on = true;
+  let skippedEventId = '';
 
   const next = (): void => {
     current = queue.shift() ?? null;
@@ -44,10 +46,17 @@ export function createSpeechPlayer(onChange: (clip: SpeechClip | null) => void, 
 
   return {
     play: (clip) => {
-      if (!on) return;
+      if (!on || clip.eventId === skippedEventId) return;
       queue.push(clip);
       if (!current) next();
       else if (audio.paused) start(); // 着信などで止められたままにしない
+    },
+    // 再生中の描写を最後まで飛ばす。1文ずつ届くため、まだ届いていない文も捨てる
+    skip: () => {
+      if (!current) return;
+      skippedEventId = current.eventId;
+      queue = queue.filter((clip) => clip.eventId !== skippedEventId);
+      next();
     },
     keep: (isCurrent) => {
       queue = queue.filter(isCurrent);

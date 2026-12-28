@@ -723,6 +723,11 @@ export function SessionView({ roomId, onExit }: SessionViewProps) {
           </svg>
           読み上げ: {speechOn ? 'オン' : 'オフ'}
         </button>
+        {speechOn && (
+          <button className="btn" type="button" disabled={!speaking} title="いまの描写の残りの読み上げを飛ばします（自分の画面だけ）" onClick={player.skip}>
+            音声をスキップ
+          </button>
+        )}
         {speechOn && speaking && speechBlocked && (
           <span role="status" style={{ fontSize: 13, color: 'var(--gold)' }}>画面を押すと読み上げが始まります</span>
         )}

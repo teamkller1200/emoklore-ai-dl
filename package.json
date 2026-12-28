@@ -9,7 +9,7 @@
     "start": "node src/server/index.ts",
     "rulebook": "node src/server/rulebook.ts",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit",
-    "test": "node --test \"src/rules/**/*.test.ts\" \"src/server/**/*.test.ts\""
+    "test": "node --test \"src/rules/**/*.test.ts\" \"src/server/**/*.test.ts\" \"src/client/**/*.test.ts\""
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
