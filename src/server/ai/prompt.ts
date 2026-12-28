@@ -756,7 +756,7 @@ export function buildNarrationMessages(ctx: PromptContext): ChatMessage[] {
   const userContent = [
     selectedLogs.length > 0 && started ? `## 直近のログ\n${selectedLogs.join('\n')}` : '## 導入\nセッションを開始する最初の描写を書いてください。',
     ...directives,
-    '上記の流れに続けて、次のDLの発言を6.2節のJSONオブジェクトだけで出力してください。',
+    '上記の流れに続けて、次のDLの発言を、指定した形式のJSONオブジェクトだけで出力してください。',
   ].join('\n\n');
 
   return [
